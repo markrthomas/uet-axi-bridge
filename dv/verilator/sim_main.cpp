@@ -248,8 +248,6 @@ static uint32_t axil_read(uint16_t a) {
 static void drain(int max_cycles) {   // run until RX empty + DUT idle
   for (int i = 0; i < max_cycles; i++) {
     tick();
-    uint32_t sts = 0;  // peek STATUS ACTIVE via a cheap read occasionally
-    (void)sts;
     if (rx.idle()) {
       // give the DMA/scoreboard/framer time to settle after the last beat
       bool quiet = !dut->m_axi_awvalid && !dut->m_axi_wvalid &&
