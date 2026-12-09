@@ -1,0 +1,112 @@
+# Build & verification plan — uet_axi_bridge
+
+Minimal UET → AXI4-MM bridge. This is the living plan; it records what is built
+and what remains. It expands the original handoff plan to match the workspace
+DV standard (`../DV_STANDARDS.md`).
+
+## 1. Objective & scope
+
+Synthesizable SystemVerilog bridge: Ethernet MAC (512-bit AXI4-Stream) → host
+memory (512-bit AXI4-MM master). v1 is deliberately minimal:
+
+- **Protocol subset:** UET AI Base Profile, Reliable Unordered Delivery (RUD),
+  RDMA-Write only.
+- **Simplifications:** single Packet Delivery Context (PDC), single Memory
+  Region (MR) via CSRs, no Transport Security Sublayer (TSS/AES-GCM), static
+  entropy (no congestion spraying).
+- **Out-of-order placement:** exploit RUD — write each packet's payload directly
+  to `mr_base + ses.offset` over AXI4-MM, with no payload reorder buffer.
+
+## 2. Interfaces
+
+- **RX** `s_axis_rx_*`: 512-bit AXI4-Stream, one packet per beat boundary
+  (packet starts on byte 0 of a beat).
+- **TX** `m_axis_tx_*`: 512-bit AXI4-Stream (UET ACK frames).
+- **Host memory** `m_axi_*`: 512-bit AXI4-MM write master. `awsize=3'b110`
+  (64 B/beat), `awburst=2'b01` (INCR); respects the 4 KB boundary rule.
+- **Control** `s_axil_*`: 32-bit AXI4-Lite slave.
+
+Single clock `clk`, active-low synchronous reset `rst_n`.
+
+## 3. Module plan & status
+
+| # | Module | Role | Status |
+|---|--------|------|--------|
+| 1 | `uet_pkg.sv` | structs, offsets, opcodes, CSR offsets, constants | **done** |
+| 1 | `uet_csr.sv` | AXI4-Lite CSR block | **done** |
+| 2 | `uet_rx_parser.sv` | outer + UET PDS/SES parse, validation, write descriptor, payload realign + stream (backpressure) | **done** |
+| 2 | — payload realignment | fixed 2-beat barrel shift onto byte-0 | **done** (in parser) |
+| 3 | `uet_axi_dma_wr.sv` | AXI4-MM write engine: AW/W/B, lane shift, 4 KB split, `wstrb`, single-outstanding, commit pulse | **done** |
+| 4 | `uet_pds_tracker.sv` | 256-bit PSN sliding-window scoreboard, cumulative ACK advance | **done** |
+| 4 | `uet_tx_framer.sv` | build + send 64 B UET ACK frames (swap MAC/IP/UDP, SACK bitmap) | **done** |
+| — | `uet_axi_bridge.sv` | top-level structural wrapper | **done** (all six modules wired) |
+
+### Done — Step 1 (CSR) & Step 2 (parser)
+
+- `docs/register_map.md`: CSR map + bit-accurate 74-byte prologue (outer 42 B +
+  PDS 8 B + SES 24 B) with v1 simplifications spelled out.
+- `uet_pkg.sv`: header byte offsets, expected constants, CSR offsets, the fixed
+  AXI encodings and the `wr_desc_t` write descriptor.
+- `uet_csr.sv`: AXI4-Lite slave (AW/W/B/AR/R), byte-strobe writes, W1C sticky
+  error bits, RX packet counter, soft reset, `ID` register.
+- `uet_rx_parser.sv`: captures beat 0, decodes the prologue at beat 1, validates
+  (EtherType/proto/UDP port/PDS type/SES opcode = format; `rkey` vs `MR_RKEY`;
+  `offset+len ≤ MR_LEN` bounds), emits a one-cycle write descriptor + the outer
+  header (for the ACK), then realigns the payload (fixed 2-beat barrel shift so
+  payload byte 0 lands on byte lane 0) and streams it with backpressure. A new
+  packet is admitted only when the DMA is free (single-outstanding).
+
+### Done — Step 3 (payload DMA)
+
+`uet_axi_dma_wr` latches the descriptor and the byte-0-aligned payload stream and:
+
+- computes `target_addr = {MR_BASE_HI, MR_BASE_LO} + ses.offset`;
+- left-shifts the payload by `addr[5:0]` to land on the correct byte lanes and
+  masks the lead/tail lanes with `wstrb`;
+- splits the transfer so no INCR burst crosses a 4 KB boundary (one AW/W/B burst
+  at a time);
+- pulses `commit_{valid,psn}` on the final B so the scoreboard advances.
+
+### Done — Step 4 (ACK path)
+
+- `uet_pds_tracker`: `bitmap[255:0]` anchored at `base_psn`; on a committed write
+  it sets bit `psn - base_psn` and advances `base_psn` across the contiguous run
+  of leading 1s, pulsing `ack_valid` with the new cumulative PSN + SACK bitmap.
+  `base_psn` (re)loads from `BASE_PSN` on soft reset.
+- `uet_tx_framer`: stores the peer's outer header and, on each scoreboard update,
+  emits one 64 B UET ACK (src<->dst MAC/IP/UDP-port swapped) carrying the
+  cumulative ACK PSN and the low 16 B of the SACK bitmap. Requests coalesce.
+
+## 4. Verification plan
+
+OSS gate = cocotb on Icarus (cocotb 1.9.2), hand-rolled BFMs. Phases:
+
+1. **CSR smoke** — write/read all registers, reset defaults, ID. ✅
+2. **RX validation** — accept a well-formed packet (RX_PKT_CNT++), reject bad
+   `rkey` (RKEY_ERR), reject out-of-bounds (BOUNDS_ERR), soft reset. ✅
+3. **Single in-order RDMA-Write** — 1 B / 63 B / 64 B / 256 B / 1000 B payloads;
+   exact placement checked against a cocotb AXI4-MM memory model, plus a
+   well-formed ACK frame with swapped addressing. ✅
+4. **Out-of-order delivery** — a 4 KB message as four 1 KB packets arriving
+   PSN 3 → 1 → 4 → 2 (base_psn=1); zero-copy placement at the right offsets and
+   cumulative-ACK sequence `1, 2, 2, 5` (clean advance after PSN 2). ✅
+5. **Corner cases** — 4 KB-boundary split (≥2 bursts), unaligned offsets
+   (wstrb lanes, neighbours untouched), invalid R_Key, out-of-bounds offset,
+   AW/W-ready + RX backpressure. ✅
+
+Implemented across `dv/cocotb/test_uet_bridge.py` (phases 1–2, 5) and
+`dv/cocotb/test_uet_ack.py` (phases 3–4): 11 tests, all green via `make regress`.
+
+Still to do, per `../DV_STANDARDS.md` (currently n/a stubs): Verilator
+`--coverage` (`coverage.info`, 80 % floor), SymbiYosys formal for the CSR
+handshake and PSN-scoreboard invariants, and randomized `stress`.
+
+## 5. Open points
+
+- **UET header layout** is a documented v1 subset modeled on the public UET
+  structure (PDS precedes SES; per-packet PSN; SES carries opcode / msg-id /
+  rkey / offset / length). The exact UEC 1.0/1.1 bit layout is behind the
+  consortium's terms; see `docs/register_map.md` for exactly what is modeled.
+- **`UET_UDP_PORT`** (`0x4EEE`) is a placeholder; set to the real assigned port
+  when adopting against the spec.
+- **PSN width** is 16-bit on the wire in v1 (scoreboard window 256).

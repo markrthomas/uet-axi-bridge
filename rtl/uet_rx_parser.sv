@@ -1,0 +1,250 @@
+// =============================================================================
+// uet_rx_parser.sv — UET RX header parser, validator, payload realigner.
+//
+// Consumes the 512-bit AXI4-Stream from the MAC. Beat 0 + the low bytes of
+// beat 1 hold the 74-byte prologue (outer 42B + PDS 8B + SES 24B, see
+// docs/register_map.md). At beat 1 the parser extracts and validates the
+// headers and, on success, emits a one-cycle write descriptor
+// {addr, length, psn, msg_id} together with the captured outer header (for the
+// TX ACK), then realigns and streams the payload so that payload byte 0 lands
+// on byte lane 0 of the m_pl_* AXI4-Stream.
+//
+// The payload starts at byte PROLOGUE_LEN (74) = 1 beat + 10 bytes, a constant
+// offset, so realignment is a fixed 2-beat barrel shift (plan "Step 2").
+// Backpressure on m_pl_tready propagates to s_axis_rx_tready. A new packet is
+// admitted only when the DMA is free (dma_busy == 0): single-outstanding.
+//
+// Research/DV model, NOT a compliant UET implementation.
+// =============================================================================
+`include "uet_pkg.sv"
+
+module uet_rx_parser
+  import uet_pkg::*;
+(
+    input  logic              clk,
+    input  logic              rst_n,
+
+    input  logic              enable,
+    input  logic              dma_busy,       // back-pressure new packets
+    input  logic [63:0]       cfg_mr_base,
+    input  logic [31:0]       cfg_mr_len,
+    input  logic [31:0]       cfg_mr_rkey,
+
+    // ---- RX AXI4-Stream slave ----------------------------------------------
+    input  logic [DATA_W-1:0] s_axis_rx_tdata,
+    input  logic [KEEP_W-1:0] s_axis_rx_tkeep,
+    input  logic              s_axis_rx_tvalid,
+    output logic              s_axis_rx_tready,
+    input  logic              s_axis_rx_tlast,
+
+    // ---- write descriptor + ACK template out (1-cycle strobe m_desc_valid) --
+    output wr_desc_t          m_desc,
+    output logic [8*OUTER_LEN-1:0] m_outer,   // bytes 0..41 of the packet
+    output logic              m_desc_valid,
+
+    // ---- realigned payload AXI4-Stream master -------------------------------
+    output logic [DATA_W-1:0] m_pl_tdata,
+    output logic [KEEP_W-1:0] m_pl_tkeep,
+    output logic              m_pl_tvalid,
+    input  logic              m_pl_tready,
+    output logic              m_pl_tlast,
+
+    // ---- status pulses ------------------------------------------------------
+    output logic              rx_pkt_inc,
+    output logic              rkey_err,
+    output logic              bounds_err,
+    output logic              busy
+);
+
+  // payload sub-beat offset: bytes of beat 1 that precede the payload
+  localparam int unsigned PL_SHIFT = PROLOGUE_LEN - BYTES_PER_BEAT; // 10
+
+  // ---- big-endian field extractors -----------------------------------------
+  localparam int unsigned WIN_W = 560;        // {beat1[47:0], beat0}
+
+  function automatic logic [15:0] be16(input logic [WIN_W-1:0] w, input int off);
+    return {w[8*off +: 8], w[8*(off+1) +: 8]};
+  endfunction
+  function automatic logic [31:0] be32(input logic [WIN_W-1:0] w, input int off);
+    return {w[8*off +: 8], w[8*(off+1) +: 8], w[8*(off+2) +: 8], w[8*(off+3) +: 8]};
+  endfunction
+  function automatic logic [63:0] be64(input logic [WIN_W-1:0] w, input int off);
+    return {w[8*off +: 8], w[8*(off+1) +: 8], w[8*(off+2) +: 8], w[8*(off+3) +: 8],
+            w[8*(off+4) +: 8], w[8*(off+5) +: 8], w[8*(off+6) +: 8], w[8*(off+7) +: 8]};
+  endfunction
+
+  function automatic logic [KEEP_W-1:0] keepmask(input int n);
+    logic [KEEP_W-1:0] m;
+    m = '0;
+    for (int i = 0; i < KEEP_W; i++) m[i] = (i < n);
+    return m;
+  endfunction
+
+  // ---- FSM ------------------------------------------------------------------
+  typedef enum logic [2:0] { S_IDLE, S_HDR, S_PAY, S_FLUSH, S_DROP } state_e;
+  state_e state;
+
+  logic [DATA_W-1:0] d0;        // captured beat 0 (header + outer)
+  logic [DATA_W-1:0] dprev;     // previous payload beat (for realign)
+  logic [31:0]       rem;       // payload bytes still to emit
+
+  logic rx_hs;
+  assign rx_hs = s_axis_rx_tvalid & s_axis_rx_tready;
+
+  assign busy = (state != S_IDLE);
+
+  // ---- header window + decode (valid in S_HDR, beat 1 live on the bus) ------
+  logic [WIN_W-1:0] win;
+  assign win = {s_axis_rx_tdata[47:0], d0};
+
+  logic [15:0] ethertype, udp_dport, h_psn, h_msgid;
+  logic [7:0]  ip_proto, pds_ctl, ses_opc;
+  logic [31:0] h_rkey, h_len;
+  logic [63:0] h_offset;
+
+  assign ethertype = be16(win, OFF_ETHERTYPE);
+  assign ip_proto  = win[8*OFF_IP_PROTO +: 8];
+  assign udp_dport = be16(win, OFF_UDP_DPORT);
+  assign pds_ctl   = win[8*OFF_PDS_CTL +: 8];
+  assign ses_opc   = win[8*OFF_SES_OPC +: 8];
+  assign h_psn     = be16(win, OFF_PDS_PSN);
+  assign h_msgid   = be16(win, OFF_SES_MSGID);
+  assign h_rkey    = be32(win, OFF_SES_RKEY);
+  assign h_offset  = be64(win, OFF_SES_OFFS);
+  assign h_len     = be32(win, OFF_SES_LEN);
+
+  logic        format_ok, rkey_ok, bounds_ok, accept;
+  logic [63:0] bounds_end, target_addr;
+
+  assign format_ok = (ethertype == ETHERTYPE_IPV4)
+                   & (ip_proto  == IP_PROTO_UDP)
+                   & (udp_dport == UET_UDP_PORT)
+                   & (pds_ctl[7:4] == PDS_TYPE_RUD_REQ)
+                   & (pds_ctl[3:0] == PDS_NEXTHDR_SES)
+                   & (ses_opc   == UET_OP_RDMA_WRITE);
+  assign rkey_ok     = (h_rkey == cfg_mr_rkey);
+  assign bounds_end  = h_offset + {32'd0, h_len};
+  assign bounds_ok   = (bounds_end <= {32'd0, cfg_mr_len});
+  assign target_addr = cfg_mr_base + h_offset;
+  assign accept      = format_ok & rkey_ok & bounds_ok;
+
+  // beat-1 acceptance strobe
+  logic hdr_beat;
+  assign hdr_beat   = (state == S_HDR) & rx_hs;
+  assign rx_pkt_inc = hdr_beat & accept;
+  assign rkey_err   = hdr_beat & format_ok & ~rkey_ok;
+  assign bounds_err = hdr_beat & format_ok & rkey_ok & ~bounds_ok;
+
+  assign m_desc_valid = rx_pkt_inc;
+  assign m_desc.addr   = target_addr;
+  assign m_desc.length = h_len;
+  assign m_desc.psn    = h_psn;
+  assign m_desc.msg_id = h_msgid;
+  assign m_outer       = d0[8*OUTER_LEN-1:0];
+
+  // ---- payload output -------------------------------------------------------
+  // Realigned beat = { current[8*PL_SHIFT-1:0], dprev[DATA_W-1:8*PL_SHIFT] }.
+  logic [DATA_W-1:0] pay_pay;   // from current+previous beat (S_PAY)
+  logic [DATA_W-1:0] pay_flush; // residual from dprev only (S_FLUSH)
+  assign pay_pay   = {s_axis_rx_tdata[8*PL_SHIFT-1:0], dprev[DATA_W-1:8*PL_SHIFT]};
+  assign pay_flush = {{(8*PL_SHIFT){1'b0}},            dprev[DATA_W-1:8*PL_SHIFT]};
+
+  logic [6:0] this_bytes;
+  assign this_bytes = (rem >= 32'd64) ? 7'd64 : rem[6:0];
+
+  always_comb begin
+    m_pl_tvalid = 1'b0;
+    m_pl_tdata  = pay_pay;
+    m_pl_tkeep  = keepmask({25'd0, this_bytes});
+    m_pl_tlast  = (rem <= 32'd64);
+    unique case (state)
+      S_PAY: begin
+        m_pl_tvalid = s_axis_rx_tvalid;   // one output beat per input beat
+        m_pl_tdata  = pay_pay;
+      end
+      S_FLUSH: begin
+        m_pl_tvalid = 1'b1;
+        m_pl_tdata  = pay_flush;
+      end
+      default: ;
+    endcase
+  end
+
+  logic pl_fire;
+  assign pl_fire = m_pl_tvalid & m_pl_tready;
+
+  // ---- tready ---------------------------------------------------------------
+  always_comb begin
+    unique case (state)
+      S_IDLE:  s_axis_rx_tready = enable & ~dma_busy;
+      S_HDR:   s_axis_rx_tready = 1'b1;
+      S_PAY:   s_axis_rx_tready = m_pl_tready;  // consume one input per output
+      S_DROP:  s_axis_rx_tready = 1'b1;
+      default: s_axis_rx_tready = 1'b0;         // S_FLUSH: no input
+    endcase
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      state  <= S_IDLE;
+      d0     <= '0;
+      dprev  <= '0;
+      rem    <= '0;
+    end else begin
+      unique case (state)
+        S_IDLE: begin
+          if (rx_hs) begin
+            d0 <= s_axis_rx_tdata;
+            state <= s_axis_rx_tlast ? S_IDLE : S_HDR;   // runt -> drop
+          end
+        end
+
+        S_HDR: begin
+          if (rx_hs) begin
+            dprev  <= s_axis_rx_tdata;      // beat 1 is first payload carrier
+            rem    <= h_len;
+            if (!accept) begin
+              state <= s_axis_rx_tlast ? S_IDLE : S_DROP;
+            end else if (h_len == 32'd0) begin
+              state <= s_axis_rx_tlast ? S_IDLE : S_DROP;
+            end else if (s_axis_rx_tlast) begin
+              state <= S_FLUSH;             // payload wholly within beat 1
+            end else begin
+              state <= S_PAY;
+            end
+          end
+        end
+
+        S_PAY: begin
+          if (pl_fire) begin
+            dprev <= s_axis_rx_tdata;
+            rem   <= rem - {25'd0, this_bytes};
+            if (rem <= 32'd64) begin
+              // last payload beat emitted this cycle
+              state <= s_axis_rx_tlast ? S_IDLE : S_DROP;
+            end else if (s_axis_rx_tlast) begin
+              state <= S_FLUSH;             // input ended, residual in dprev
+            end
+          end
+        end
+
+        S_FLUSH: begin
+          if (pl_fire)
+            state <= S_IDLE;
+        end
+
+        S_DROP: begin
+          if (rx_hs && s_axis_rx_tlast)
+            state <= S_IDLE;
+        end
+
+        default: state <= S_IDLE;
+      endcase
+    end
+  end
+
+  // ---- silence unused header/keep bits --------------------------------------
+  logic _unused;
+  assign _unused = &{1'b0, win, s_axis_rx_tkeep, dprev};
+
+endmodule

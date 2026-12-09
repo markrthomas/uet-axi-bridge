@@ -1,0 +1,55 @@
+# uet-axi-bridge — repo guidance
+
+Minimal **UET → AXI4-MM** RTL bridge: an Ethernet MAC's 512-bit AXI4-Stream RX
+carries Ultra Ethernet Transport (UET) RUD **RDMA-Write** packets; the bridge
+parses them and writes the payload into host memory over a 512-bit AXI4-MM
+master, then returns UET ACKs on the TX stream. Control is an AXI4-Lite CSR
+block. This inherits the workspace SOPs in `../CLAUDE.md` and the DV standard in
+`../DV_STANDARDS.md`.
+
+> **Not for use in real hardware as is** — a DV/research model, *modeled on* UET
+> and AMBA AXI, not a compliant implementation. See `docs/register_map.md`.
+
+## Layout
+
+```
+rtl/        uet_pkg.sv, uet_csr.sv, uet_rx_parser.sv, uet_axi_bridge.sv (top)
+dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
+dv/uvm/     (reserved) UVM bench
+docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
+```
+
+## Standard targets (run from repo root)
+
+| Target | What it does |
+|--------|--------------|
+| `make lint` | Verilator `--lint-only -Wall` on `rtl/` |
+| `make sim` | cocotb directed bench on Icarus (`dv/cocotb`) |
+| `make regress` | `lint` + `sim` — the fast CI gate |
+| `make coverage` / `formal` / `stress` | n/a stubs in v1 (land with the DMA/PDS/TX modules) |
+| `make ci` | `regress` + `coverage` + `formal` |
+| `make clean` | remove build artifacts |
+
+## Status (v1 datapath complete)
+
+Done and green (`make regress`, 11 cocotb tests): `uet_pkg`, `uet_csr`
+(AXI4-Lite), `uet_rx_parser` (parse + validation + realign + payload stream),
+`uet_axi_dma_wr` (AXI4-MM write: lane placement, 4 KB split, `wstrb`,
+single-outstanding), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
+(ACK frames), and the top wiring all six. Verified: CSR, RX validation, in-order
+placement (1 B–1000 B), unaligned offsets, 4 KB split, backpressure, in-order
+ACK + address swap, out-of-order delivery (PSN 3→1→4→2).
+
+Next (see `docs/PLAN.md`): real `coverage` (Verilator C++ `--coverage`),
+`formal` (SymbiYosys — CSR handshake + PSN-scoreboard invariants), and
+randomized `stress`; these are n/a stubs today. A CSR for the current
+`base_psn` / commit count could be surfaced for software.
+
+## Conventions
+
+- Keep RTL Verilator-`-Wall`-clean; silence genuinely-unused wide signals with a
+  single `_unused` reduction, not blanket `lint_off`.
+- cocotb/Icarus is the OSS gate (cocotb 1.9.2, pinned in `../dv_env.mk`); hand-
+  rolled BFMs, no `cocotbext-axi`.
+- Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
+  them in `dv/cocotb/bfm.py` — change both together.
