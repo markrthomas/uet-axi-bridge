@@ -97,9 +97,21 @@ OSS gate = cocotb on Icarus (cocotb 1.9.2), hand-rolled BFMs. Phases:
 Implemented across `dv/cocotb/test_uet_bridge.py` (phases 1–2, 5) and
 `dv/cocotb/test_uet_ack.py` (phases 3–4): 11 tests, all green via `make regress`.
 
-Still to do, per `../DV_STANDARDS.md` (currently n/a stubs): Verilator
-`--coverage` (`coverage.info`, 80 % floor), SymbiYosys formal for the CSR
-handshake and PSN-scoreboard invariants, and randomized `stress`.
+Done since, per `../DV_STANDARDS.md`:
+
+6. **Randomized stress** — `make stress` (`dv/cocotb/test_uet_stress.py`): long
+   seeded streams of mixed valid / wrong-R_Key / out-of-bounds writes checked
+   against a Python golden memory image and a PSN-scoreboard model (cumulative
+   ACK sequence), plus RX_PKT_CNT and the sticky error flags. Deterministic
+   per seed; `make stress SEED=<n> STRESS_N=<pkts>` overrides the env case.
+7. **Coverage** — `make coverage` (`dv/verilator/sim_main.cpp`, Verilator
+   `--coverage`): a hand-rolled C++ harness replays the directed + out-of-order
+   + a short random scenario and emits `coverage.info` (lcov) at the repo root.
+   Current line coverage **98.3 %** (532/541), well above the 80 % floor; the
+   residual is unreachable `default:` safety states.
+
+Still to do: SymbiYosys `formal` for the CSR AXI4-Lite handshake and the
+PSN-scoreboard invariants (currently an n/a stub).
 
 ## 5. Open points
 

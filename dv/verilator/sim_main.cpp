@@ -1,0 +1,388 @@
+// =============================================================================
+// sim_main.cpp — Verilator C++ coverage harness for uet_axi_bridge.
+//
+// Not the primary correctness bench (that is the cocotb bench on Icarus); this
+// harness exists to drive the RTL broadly under Verilator --coverage so
+// `make coverage` can emit coverage.info (lcov). It hand-rolls the four
+// interfaces as tiny per-cycle state machines serviced every clock:
+//   * AXI4-Lite master  — CSR config + readback
+//   * RX AXI4-Stream     — UET RUD RDMA-Write packet injector
+//   * AXI4-MM slave      — byte-addressable host-memory model (+ optional wready
+//                          throttle, to reach the DMA backpressure branches)
+//   * TX AXI4-Stream sink
+// It replays the directed scenarios the cocotb bench covers (sizes, unaligned
+// offsets, 4 KB split, bad R_Key, out-of-bounds, zero-length, out-of-order
+// delivery, soft reset) and a short pseudo-random burst, then writes the
+// coverage database. A handful of inline sanity checks guard against the
+// harness silently driving a dead DUT.
+//
+// Research/DV model, NOT a compliant UET or AXI implementation.
+// =============================================================================
+#include <verilated.h>
+#include "Vuet_axi_bridge.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <vector>
+#include <deque>
+
+// ---- CSR offsets (mirror rtl/uet_pkg.sv) ------------------------------------
+static const uint16_t CSR_CTRL = 0x00, CSR_STATUS = 0x04, CSR_MR_BASE_LO = 0x08,
+                      CSR_MR_BASE_HI = 0x0C, CSR_MR_LEN = 0x10,
+                      CSR_MR_RKEY = 0x14, CSR_BASE_PSN = 0x18,
+                      CSR_RX_PKT_CNT = 0x1C, CSR_ID = 0x20;
+static const uint32_t CTRL_ENABLE = 1u << 0, CTRL_SOFT_RESET = 1u << 1;
+static const uint32_t STS_RKEY_ERR = 1u << 1, STS_BOUNDS_ERR = 1u << 2;
+
+static const uint64_t MR_BASE = 0x1'0000'0000ull;
+static const uint32_t RKEY = 0xCAFED00Du;
+
+// ===========================================================================
+static VerilatedContext* ctx = nullptr;
+static Vuet_axi_bridge* dut = nullptr;
+
+// Byte-addressable golden/observed host memory written over AXI4-MM.
+static std::map<uint64_t, uint8_t> mem;
+static int burst_count = 0;
+static int ack_count = 0;
+static std::vector<uint16_t> ack_cums;
+static int fail = 0;
+
+static void check(bool ok, const char* what) {
+  if (!ok) { fprintf(stderr, "CHECK FAILED: %s\n", what); fail = 1; }
+}
+
+// ---- 512-bit wide helpers ---------------------------------------------------
+static void wide_set(VlWide<16>& w, const std::vector<uint8_t>& b, size_t off) {
+  for (int i = 0; i < 16; i++) w[i] = 0;
+  for (int k = 0; k < 64; k++) {
+    size_t idx = off + k;
+    if (idx < b.size()) w[k >> 2] |= (uint32_t)b[idx] << (8 * (k & 3));
+  }
+}
+static uint8_t wide_byte(const VlWide<16>& w, int k) {
+  return (w[k >> 2] >> (8 * (k & 3))) & 0xFF;
+}
+
+// ---- AXI4-MM slave FSM ------------------------------------------------------
+struct MemSlave {
+  enum { IDLE, DATA, RESP } st = IDLE;
+  uint64_t aligned = 0;
+  uint32_t awlen = 0, beat = 0;
+  bool throttle = false;
+  uint32_t lfsr = 0xACE1u;
+
+  void drive() {
+    dut->m_axi_awready = (st == IDLE);
+    // wready: high in DATA, optionally throttled to exercise the stall path
+    bool wr = (st == DATA);
+    if (throttle && wr) { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); wr = lfsr & 1; }
+    dut->m_axi_wready = wr;
+    dut->m_axi_bvalid = (st == RESP);
+    dut->m_axi_bresp = 0;
+  }
+  void sample() {
+    switch (st) {
+      case IDLE:
+        if (dut->m_axi_awvalid && dut->m_axi_awready) {
+          uint64_t awaddr = dut->m_axi_awaddr;
+          awlen = dut->m_axi_awlen;
+          aligned = awaddr - (awaddr % 64);
+          uint64_t first = aligned & ~0xFFFull;
+          uint64_t last = (aligned + (uint64_t)awlen * 64) & ~0xFFFull;
+          check(first == last, "AXI burst crosses a 4 KB boundary");
+          beat = 0; burst_count++; st = DATA;
+        }
+        break;
+      case DATA:
+        if (dut->m_axi_wvalid && dut->m_axi_wready) {
+          uint64_t ws = dut->m_axi_wstrb;
+          for (int L = 0; L < 64; L++)
+            if ((ws >> L) & 1) mem[aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
+          if (beat == awlen) check(dut->m_axi_wlast, "wlast not set on final beat");
+          if (beat == awlen) st = RESP; else beat++;
+        }
+        break;
+      case RESP:
+        if (dut->m_axi_bready) st = IDLE;
+        break;
+    }
+  }
+};
+
+// ---- TX sink ----------------------------------------------------------------
+struct TxSink {
+  void drive() { dut->m_axis_tx_tready = 1; }
+  void sample() {
+    if (dut->m_axis_tx_tvalid && dut->m_axis_tx_tready) {
+      uint16_t cum = (wide_byte(dut->m_axis_tx_tdata, 44) << 8) |
+                     wide_byte(dut->m_axis_tx_tdata, 45);
+      ack_cums.push_back(cum); ack_count++;
+    }
+  }
+};
+
+// ---- RX stream injector -----------------------------------------------------
+struct Beat { std::vector<uint8_t> bytes; size_t off; uint64_t keep; bool last; };
+struct RxDriver {
+  std::deque<Beat> q;
+  bool active = false;
+
+  void push_packet(const std::vector<uint8_t>& pkt) {
+    size_t n = pkt.size();
+    for (size_t i = 0; i < n; i += 64) {
+      Beat b; b.bytes = pkt; b.off = i; b.keep = 0;
+      size_t chunk = (n - i < 64) ? (n - i) : 64;
+      for (size_t j = 0; j < chunk; j++) b.keep |= (1ull << j);
+      b.last = (i + 64) >= n;
+      q.push_back(b);
+    }
+  }
+  void drive() {
+    if (!q.empty()) {
+      const Beat& b = q.front();
+      wide_set(dut->s_axis_rx_tdata, b.bytes, b.off);
+      dut->s_axis_rx_tkeep = b.keep;
+      dut->s_axis_rx_tvalid = 1;
+      dut->s_axis_rx_tlast = b.last ? 1 : 0;
+      active = true;
+    } else {
+      dut->s_axis_rx_tvalid = 0;
+      dut->s_axis_rx_tlast = 0;
+      active = false;
+    }
+  }
+  void sample() {
+    if (!q.empty() && dut->s_axis_rx_tvalid && dut->s_axis_rx_tready) q.pop_front();
+  }
+  bool idle() const { return q.empty(); }
+};
+
+// ---- AXI4-Lite master FSM ---------------------------------------------------
+// The CSR uses registered awready/wready/arready that pulse for one cycle, and
+// the write/read only commits on the *next* edge while the master still holds
+// the corresponding *valid high. So each phase keeps *valid asserted through the
+// fire cycle (W_FIRE / R_FIRE) before deasserting and retiring bvalid / rvalid.
+struct AxilMaster {
+  enum { IDLE, W_HS, W_FIRE, W_B, W_BR, R_HS, R_FIRE, R_ACK } st = IDLE;
+  uint16_t addr = 0; uint32_t wdata = 0, wstrb = 0xF;
+  uint32_t rdata = 0; bool rdone = false;
+
+  void start_write(uint16_t a, uint32_t d, uint32_t strb = 0xF) {
+    addr = a; wdata = d; wstrb = strb; st = W_HS;
+  }
+  void start_read(uint16_t a) { addr = a; rdone = false; st = R_HS; }
+
+  void drive() {
+    bool aw = (st == W_HS || st == W_FIRE);
+    dut->s_axil_awvalid = aw;
+    dut->s_axil_wvalid = aw;
+    dut->s_axil_awaddr = addr; dut->s_axil_wdata = wdata; dut->s_axil_wstrb = wstrb;
+    dut->s_axil_bready = (st == W_BR);               // retire bvalid only here
+    dut->s_axil_arvalid = (st == R_HS || st == R_FIRE);
+    dut->s_axil_araddr = addr;
+    dut->s_axil_rready = (st == R_HS || st == R_FIRE || st == R_ACK);
+  }
+  void sample() {
+    switch (st) {
+      case W_HS:                                     // ready pulsed; hold valid
+        if (dut->s_axil_awready && dut->s_axil_wready) st = W_FIRE;
+        break;
+      case W_FIRE: st = W_B; break;                  // wr_fire commits, bvalid set
+      case W_B:
+        if (dut->s_axil_bvalid) st = W_BR;           // observe bvalid before retiring
+        break;
+      case W_BR: st = IDLE; break;                   // bready retires bvalid this edge
+      case R_HS:
+        if (dut->s_axil_arready) st = R_FIRE;        // arready pulsed; hold arvalid
+        break;
+      case R_FIRE:
+        if (dut->s_axil_rvalid) { rdata = dut->s_axil_rdata; rdone = true; st = R_ACK; }
+        break;
+      case R_ACK:
+        if (!dut->s_axil_rvalid) st = IDLE;          // rvalid retired (rready held)
+        break;
+      default: break;
+    }
+  }
+  bool busy() const { return st != IDLE; }
+};
+
+static MemSlave memslv;
+static TxSink tx;
+static RxDriver rx;
+static AxilMaster axil;
+
+static void tick() {
+  // 1. every driver/slave presents its outputs for this cycle
+  memslv.drive(); tx.drive(); rx.drive(); axil.drive();
+  dut->clk = 0; dut->eval();        // settle combinational with current DUT regs
+  // 2. sample the master-driven (combinational) handshakes + data *this* cycle,
+  //    i.e. BEFORE the rising edge advances the DUT to the next beat.
+  memslv.sample(); tx.sample(); rx.sample();
+  // 3. rising edge: DUT sequential state commits the transfers just observed
+  dut->clk = 1; dut->eval();
+  // 4. the CSR's slave outputs are registered, so sample them after the edge
+  axil.sample();
+  ctx->timeInc(1);
+}
+
+// blocking helpers (service every interface while waiting)
+static void axil_write(uint16_t a, uint32_t d, uint32_t strb = 0xF) {
+  axil.start_write(a, d, strb);
+  int g = 0;
+  while (axil.busy() && g++ < 200) tick();
+  check(!axil.busy(), "AXI-Lite write did not complete");
+  tick();
+}
+static uint32_t axil_read(uint16_t a) {
+  axil.start_read(a);
+  int g = 0;
+  while (axil.busy() && g++ < 200) tick();
+  check(!axil.busy(), "AXI-Lite read did not complete");
+  tick();
+  return axil.rdata;
+}
+static void drain(int max_cycles) {   // run until RX empty + DUT idle
+  for (int i = 0; i < max_cycles; i++) {
+    tick();
+    uint32_t sts = 0;  // peek STATUS ACTIVE via a cheap read occasionally
+    (void)sts;
+    if (rx.idle()) {
+      // give the DMA/scoreboard/framer time to settle after the last beat
+      bool quiet = !dut->m_axi_awvalid && !dut->m_axi_wvalid &&
+                   !dut->m_axi_bvalid && !dut->m_axis_tx_tvalid;
+      if (quiet && i > 8) { for (int k = 0; k < 8; k++) tick(); return; }
+    }
+  }
+}
+
+// ---- UET RUD RDMA-Write packet builder (mirrors bfm.build_uet_write) --------
+static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
+                                        uint64_t offset, int length,
+                                        bool gen_payload = true,
+                                        uint64_t eth_dst = 0, uint64_t eth_src = 0,
+                                        uint32_t ip_src = 0, uint32_t ip_dst = 0,
+                                        uint16_t udp_sport = 0) {
+  std::vector<uint8_t> p(74, 0);
+  auto be = [&](size_t at, uint64_t v, int n) {
+    for (int i = 0; i < n; i++) p[at + i] = (v >> (8 * (n - 1 - i))) & 0xFF;
+  };
+  be(0, eth_dst, 6); be(6, eth_src, 6); be(12, 0x0800, 2);   // Eth
+  p[14] = 0x45; p[22] = 64; p[23] = 0x11;                    // IPv4 ver/ttl/proto
+  be(26, ip_src, 4); be(30, ip_dst, 4);
+  be(34, udp_sport, 2); be(36, 0x4EEE, 2);                   // UDP ports
+  p[42] = 0x12; p[43] = 0;                                   // PDS ctl/flags
+  be(44, psn, 2);                                            // PSN
+  p[50] = 0x01; p[51] = 0x03;                                // SES opcode/flags
+  be(52, 0, 2);                                              // msg_id
+  be(54, rkey, 4); be(58, offset, 8); be(66, (uint32_t)length, 4);
+  if (gen_payload)
+    for (int i = 0; i < length; i++) p.push_back((uint8_t)((i * 7 + psn) & 0xFF));
+  return p;
+}
+
+// ===========================================================================
+int main(int argc, char** argv) {
+  ctx = new VerilatedContext;
+  ctx->commandArgs(argc, argv);
+  dut = new Vuet_axi_bridge{ctx};
+
+  // reset
+  dut->clk = 0; dut->rst_n = 0;
+  for (int i = 0; i < 8; i++) tick();
+  dut->rst_n = 1;
+  for (int i = 0; i < 2; i++) tick();
+
+  // ---- CSR smoke: ID + defaults + RW readback + soft reset latch ------------
+  check(axil_read(CSR_ID) == 0x55455401u, "ID register");
+  check(axil_read(CSR_STATUS) == 0, "STATUS clear out of reset");
+  axil_write(CSR_MR_BASE_LO, (uint32_t)(MR_BASE & 0xFFFFFFFF));
+  axil_write(CSR_MR_BASE_HI, (uint32_t)(MR_BASE >> 32));
+  axil_write(CSR_MR_LEN, 0x8000);
+  axil_write(CSR_MR_RKEY, RKEY);
+  axil_write(CSR_BASE_PSN, 0);
+  axil_write(CSR_MR_RKEY, 0xFF, 0x1);                 // wstrb byte write
+  check(axil_read(CSR_MR_RKEY) == ((RKEY & 0xFFFFFF00u) | 0xFF), "wstrb byte write");
+  axil_write(CSR_MR_RKEY, RKEY);
+  // exercise the full read mux + the unmapped/RO write default path
+  for (uint16_t a : {CSR_CTRL, CSR_MR_BASE_LO, CSR_MR_BASE_HI, CSR_MR_LEN,
+                     CSR_BASE_PSN, (uint16_t)0x100})
+    (void)axil_read(a);
+  axil_write(0x100, 0xDEADBEEFu);        // unmapped address: write ignored
+  axil_write(CSR_RX_PKT_CNT, 0x1234u);   // read-only register: write ignored
+  axil_write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET);  // enable + latch base_psn
+  for (int i = 0; i < 4; i++) tick();
+
+  // ---- directed writes: sizes + unaligned + 4 KB split ----------------------
+  struct Case { uint16_t psn; uint64_t off; int len; };
+  Case cases[] = {{1, 0x000, 64}, {2, 0x400, 256}, {3, 0x1000, 1000},
+                  {4, 0x2000, 1}, {5, 0x2100, 63}, {6, 0x123, 200},
+                  {7, 0x3F, 100}, {8, 0xFC0, 0x200} /* 4 KB split */};
+  for (auto& c : cases) {
+    rx.push_packet(build_write(c.psn, RKEY, c.off, c.len));
+    drain(20000);
+  }
+  // spot-check two placements landed at the right address
+  check(mem.count(MR_BASE + 0x000) && mem[MR_BASE + 0x000] == (uint8_t)((0 * 7 + 1) & 0xFF),
+        "size-64 placement byte0");
+  check(mem.count(MR_BASE + 0x123) == 1, "unaligned placement present");
+  check(burst_count >= 9, "4 KB split produced extra burst");
+
+  // ---- error paths: bad R_Key, out-of-bounds, zero-length -------------------
+  uint32_t cnt_before = axil_read(CSR_RX_PKT_CNT);
+  rx.push_packet(build_write(9, 0xBADBAD00, 0, 64));          // bad rkey
+  drain(2000);
+  rx.push_packet(build_write(10, RKEY, 0x7F00, 0x400));       // out of bounds
+  drain(2000);
+  check(axil_read(CSR_RX_PKT_CNT) == cnt_before, "error packets not counted");
+  uint32_t sts = axil_read(CSR_STATUS);
+  check((sts & STS_RKEY_ERR) && (sts & STS_BOUNDS_ERR), "sticky error flags set");
+  axil_write(CSR_STATUS, STS_RKEY_ERR | STS_BOUNDS_ERR);     // W1C
+  check((axil_read(CSR_STATUS) & (STS_RKEY_ERR | STS_BOUNDS_ERR)) == 0, "error flags cleared");
+
+  rx.push_packet(build_write(11, RKEY, 0x30, 0, false));      // zero-length accept
+  drain(2000);
+
+  // ---- out-of-order delivery (PSN 23 -> 21 -> 24 -> 22, base_psn 21) ---------
+  axil_write(CSR_BASE_PSN, 21);
+  axil_write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET);
+  for (int i = 0; i < 4; i++) tick();
+  mem.clear();
+  int before_acks = ack_count;
+  uint16_t order[] = {23, 21, 24, 22};
+  for (uint16_t psn : order) {
+    rx.push_packet(build_write(psn, RKEY, (uint64_t)(psn - 21) * 1024, 1024,
+                               true, 0x00112233'4455ull, 0x6677'8899AABBull,
+                               0x0A000001, 0x0A000002, 0x1234));
+    drain(20000);
+  }
+  check(ack_count - before_acks == 4, "four ACKs for four committed writes");
+
+  // ---- short pseudo-random burst under wready throttle ----------------------
+  memslv.throttle = true;
+  uint32_t r = 0x12345679u;
+  auto rnd = [&]() { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return r; };
+  for (int i = 0; i < 24; i++) {
+    int len = 1 + (rnd() % 1500);
+    uint64_t off = rnd() % (0x8000 - len);
+    rx.push_packet(build_write(30 + i, RKEY, off, len));
+    drain(40000);
+  }
+  memslv.throttle = false;
+
+  check(ack_count > 0, "TX framer emitted ACKs");
+  check(burst_count > 0, "AXI write bursts observed");
+
+  dut->final();
+  // write the coverage database for verilator_coverage
+#if VM_COVERAGE
+  ctx->coveragep()->write("coverage.dat");
+#endif
+  printf("sim_main: %d bursts, %d ACKs, %zu mem bytes, result=%s\n",
+         burst_count, ack_count, mem.size(), fail ? "FAIL" : "PASS");
+  delete dut; delete ctx;
+  return fail;
+}

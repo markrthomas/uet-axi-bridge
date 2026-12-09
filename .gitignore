@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- RTL/DV build artifacts -------------------------------------------------
+obj_dir/
+sim_build/
+results.xml
+dump.fst
+*.vcd
+coverage.dat
+coverage.info
