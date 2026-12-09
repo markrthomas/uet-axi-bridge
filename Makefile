@@ -1,10 +1,11 @@
 # =============================================================================
 # uet-axi-bridge — root DV gate. Standard targets per ~/proj/DV_STANDARDS.md.
 #
-# lint + sim (cocotb directed bench on Icarus) are real and cover the full v1
-# datapath. coverage / formal / stress print an "n/a" stub and exit 0 (the
-# Verilator C++ coverage harness, SymbiYosys .sby files and randomized stress
-# are not authored yet — see docs/PLAN.md). A stub is not a pass.
+# lint + sim (cocotb directed bench on Icarus) and stress (randomized cocotb
+# bench vs. a Python golden model) are real and cover the full v1 datapath.
+# coverage / formal print an "n/a" stub and exit 0 (the Verilator C++ coverage
+# harness and SymbiYosys .sby files are not authored yet — see docs/PLAN.md).
+# A stub is not a pass.
 # =============================================================================
 
 VERILATOR ?= verilator
@@ -28,7 +29,7 @@ help:
 	@echo "  regress    lint + sim  — the fast CI gate"
 	@echo "  coverage   Verilator --coverage -> coverage.info  (n/a stub in v1)"
 	@echo "  formal     SymbiYosys BMC + cover on key modules   (n/a stub in v1)"
-	@echo "  stress     randomized simulation                   (n/a stub in v1)"
+	@echo "  stress     randomized cocotb bench vs. a Python golden model"
 	@echo "  ci         regress + coverage + formal"
 	@echo "  clean      remove build artifacts"
 
@@ -55,7 +56,7 @@ formal:
 	fi
 
 stress:
-	@echo "[STRESS] n/a: randomized stress not authored yet (docs/PLAN.md)"
+	$(MAKE) -C dv/cocotb smoke MODULE=test_uet_stress
 
 ci: regress coverage formal
 	@echo "ci: OK"
