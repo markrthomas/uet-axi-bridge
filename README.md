@@ -37,6 +37,9 @@ module-by-module build and verification plan.
 make lint       # Verilator --lint-only -Wall
 make sim        # cocotb directed bench on Icarus
 make regress    # lint + sim (the fast gate)
+make stress     # randomized cocotb bench vs. a Python golden model
+make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
+make ci         # regress + coverage + formal
 ```
 
 Toolchain (pinned in the workspace `../dv_env.mk`): Verilator ≥ 5.03x,
@@ -52,5 +55,10 @@ CSR smoke, RX validation, soft reset, in-order placement (1 B–1000 B), unalign
 offsets, 4 KB split, AXI/RX backpressure, in-order ACK with address swap, and
 the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5).
 
-**Next (currently n/a stubs):** Verilator `--coverage`, SymbiYosys formal, and
-randomized `stress`, per the workspace DV standard. See `docs/PLAN.md`.
+Beyond the fast gate: `make stress` runs seeded random streams against a Python
+golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
+coverage** via a Verilator `--coverage` C++ harness.
+
+**Next:** SymbiYosys `formal` for the CSR handshake and PSN-scoreboard
+invariants (currently an n/a stub), per the workspace DV standard. See
+`docs/PLAN.md`.

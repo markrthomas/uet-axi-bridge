@@ -48,6 +48,14 @@ ifdef TESTCASE
 export TESTCASE
 endif
 
+# Randomized stress knobs (honoured by test_uet_stress.py).
+ifdef SEED
+export SEED
+endif
+ifdef STRESS_N
+export STRESS_N
+endif
+
 .PHONY: smoke
 smoke:
 	rm -f results.xml

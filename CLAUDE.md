@@ -26,7 +26,9 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make lint` | Verilator `--lint-only -Wall` on `rtl/` |
 | `make sim` | cocotb directed bench on Icarus (`dv/cocotb`) |
 | `make regress` | `lint` + `sim` — the fast CI gate |
-| `make coverage` / `formal` / `stress` | n/a stubs in v1 (land with the DMA/PDS/TX modules) |
+| `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
+| `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
+| `make formal` | n/a stub (SymbiYosys CSR + PSN invariants, next) |
 | `make ci` | `regress` + `coverage` + `formal` |
 | `make clean` | remove build artifacts |
 
@@ -40,10 +42,13 @@ single-outstanding), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
 placement (1 B–1000 B), unaligned offsets, 4 KB split, backpressure, in-order
 ACK + address swap, out-of-order delivery (PSN 3→1→4→2).
 
-Next (see `docs/PLAN.md`): real `coverage` (Verilator C++ `--coverage`),
-`formal` (SymbiYosys — CSR handshake + PSN-scoreboard invariants), and
-randomized `stress`; these are n/a stubs today. A CSR for the current
-`base_psn` / commit count could be surfaced for software.
+Also green: `make stress` (seeded random cocotb bench vs. a Python golden
+memory + PSN-scoreboard model) and `make coverage` (Verilator `--coverage` C++
+harness in `dv/verilator/`, `coverage.info`/lcov at repo root, 98.3 % line).
+
+Next (see `docs/PLAN.md`): `formal` (SymbiYosys — CSR handshake + PSN-scoreboard
+invariants); still an n/a stub today. A CSR for the current `base_psn` / commit
+count could be surfaced for software.
 
 ## Conventions
 

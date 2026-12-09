@@ -1,10 +1,11 @@
 # =============================================================================
 # uet-axi-bridge — root DV gate. Standard targets per ~/proj/DV_STANDARDS.md.
 #
-# lint + sim (cocotb directed bench on Icarus) are real and cover the full v1
-# datapath. coverage / formal / stress print an "n/a" stub and exit 0 (the
-# Verilator C++ coverage harness, SymbiYosys .sby files and randomized stress
-# are not authored yet — see docs/PLAN.md). A stub is not a pass.
+# lint + sim (cocotb directed bench on Icarus) and stress (randomized cocotb
+# bench vs. a Python golden model) are real and cover the full v1 datapath.
+# coverage / formal print an "n/a" stub and exit 0 (the Verilator C++ coverage
+# harness and SymbiYosys .sby files are not authored yet — see docs/PLAN.md).
+# A stub is not a pass.
 # =============================================================================
 
 VERILATOR ?= verilator
@@ -26,9 +27,9 @@ help:
 	@echo "  lint       Verilator --lint-only -Wall on rtl/"
 	@echo "  sim        cocotb directed bench on Icarus (CSR + RX parser)"
 	@echo "  regress    lint + sim  — the fast CI gate"
-	@echo "  coverage   Verilator --coverage -> coverage.info  (n/a stub in v1)"
+	@echo "  coverage   Verilator --coverage C++ harness -> coverage.info (lcov)"
 	@echo "  formal     SymbiYosys BMC + cover on key modules   (n/a stub in v1)"
-	@echo "  stress     randomized simulation                   (n/a stub in v1)"
+	@echo "  stress     randomized cocotb bench vs. a Python golden model"
 	@echo "  ci         regress + coverage + formal"
 	@echo "  clean      remove build artifacts"
 
@@ -44,8 +45,17 @@ cocotb:
 regress: lint sim
 	@echo "regress: OK"
 
+COV_FLOOR ?= 80
+
 coverage:
-	@echo "[COVERAGE] n/a: Verilator C++ --coverage harness not authored yet (docs/PLAN.md)"
+	@if command -v $(VERILATOR) >/dev/null 2>&1; then \
+	  $(MAKE) -C dv/verilator run && \
+	  verilator_coverage --write-info coverage.info dv/verilator/coverage.dat >/dev/null && \
+	  echo "[COVERAGE] coverage.info written (lcov)"; \
+	  awk -F, '/^DA:/{t++; if($$2+0>0)h++} END{if(t)printf "[COVERAGE] line coverage: %d/%d = %.1f%% (aspirational floor %s%%)\n",h,t,100*h/t,"$(COV_FLOOR)"}' coverage.info; \
+	else \
+	  echo "[COVERAGE] n/a: $(VERILATOR) not found; install Verilator to run coverage"; \
+	fi
 
 formal:
 	@if command -v $(SBY) >/dev/null 2>&1; then \
@@ -55,13 +65,14 @@ formal:
 	fi
 
 stress:
-	@echo "[STRESS] n/a: randomized stress not authored yet (docs/PLAN.md)"
+	$(MAKE) -C dv/cocotb smoke MODULE=test_uet_stress
 
 ci: regress coverage formal
 	@echo "ci: OK"
 
 clean:
 	$(MAKE) -C dv/cocotb clean
+	$(MAKE) -C dv/verilator clean
 	rm -rf obj_dir coverage.info coverage.dat
 	find . -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "clean: OK"
