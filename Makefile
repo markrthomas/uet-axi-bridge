@@ -3,13 +3,12 @@
 #
 # lint + sim (cocotb directed bench on Icarus), stress (randomized cocotb bench
 # vs. a Python golden model), coverage (Verilator C++ harness -> lcov) and
-# formal (yosys-smtbmc BMC + k-induction + cover on uet_csr and
-# uet_pds_tracker, dv/formal/) are all real. coverage / formal print "n/a" and
+# formal (yosys-smtbmc BMC + k-induction + cover on uet_csr, uet_pds_tracker
+# and uet_axi_dma_wr, dv/formal/) are all real. coverage / formal print "n/a" and
 # exit 0 only when their tools are missing — a stub is not a pass.
 # =============================================================================
 
 VERILATOR ?= verilator
-SBY       ?= sby
 
 RTL_DIR  := rtl
 TOP      := uet_axi_bridge
@@ -28,7 +27,7 @@ help:
 	@echo "  sim        cocotb directed bench on Icarus (CSR + RX parser)"
 	@echo "  regress    lint + sim  — the fast CI gate"
 	@echo "  coverage   Verilator --coverage C++ harness -> coverage.info (lcov)"
-	@echo "  formal     BMC + k-induction + cover: CSR AXI4-Lite + PSN scoreboard"
+	@echo "  formal     BMC + k-induction + cover: CSR, PSN scoreboard, DMA write engine"
 	@echo "  stress     randomized cocotb bench vs. a Python golden model"
 	@echo "  ci         regress + coverage + formal"
 	@echo "  clean      remove build artifacts"

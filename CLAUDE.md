@@ -15,7 +15,7 @@ block. This inherits the workspace SOPs in `../CLAUDE.md` and the DV standard in
 ```
 rtl/        uet_pkg.sv, uet_csr.sv, uet_rx_parser.sv, uet_axi_bridge.sv (top)
 dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
-dv/formal/  yosys-smtbmc proofs (fv_uet_csr.sv, fv_uet_pds_tracker.sv)
+dv/formal/  yosys-smtbmc proofs (fv_*.sv harnesses, uet_axi_dma_wr_props.svh)
 dv/uvm/     (reserved) UVM bench
 docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 ```
@@ -29,7 +29,7 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
-| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker` (`dv/formal/`) |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs) (`dv/formal/`) |
 | `make ci` | `regress` + `coverage` + `formal` |
 | `make clean` | remove build artifacts |
 
@@ -49,10 +49,12 @@ harness in `dv/verilator/`, `coverage.info`/lcov at repo root, 98.3 % line).
 
 Also green: `make formal` — unbounded proofs (k-induction) for the CSR AXI4-Lite
 slave + register semantics and the PSN-scoreboard invariants (tracker proved at
-`WIN = 32`; the RTL is parametric, the bridge uses 256), all covers reached.
+`WIN = 32`; the RTL is parametric, the bridge uses 256), and the DMA write
+engine (AXI4 write-master rules, 4 KB split, packet accounting; exact WSTRB +
+byte placement with free payload), all covers reached.
 
-Next (see `docs/PLAN.md`): formal on the parser / DMA engine; a CSR for the
-current `base_psn` / commit count.
+Next (see `docs/PLAN.md`): formal on the RX parser; a CSR for the current
+`base_psn` / commit count.
 
 ## Conventions
 
@@ -64,7 +66,12 @@ current `base_psn` / commit count.
   (`dv/formal/yosys_compat.py` strips it and qualifies package names into
   `dv/formal/build/src`) and no `return` / `T'(x)` with a parameter `T`, so keep
   RTL functions Verilog-2005 style and spell parameter-width constants with
-  replication. In-RTL invariants go under `ifdef FORMAL` (Verilator/Icarus
-  never define it). Run smtbmc with `--unroll` — z3 4.8.12 stalls without it.
+  replication; write power-of-two scaling as concatenation, not `*` (a
+  multiplier sinks the solver). In-RTL invariants go under `ifdef FORMAL`
+  (Verilator/Icarus never define it); bigger property sets live in
+  `dv/formal/<module>_props.svh`, `include`d there (Yosys 0.33 has no
+  hierarchical references; write package names qualified in them). Run smtbmc
+  with `--unroll` (z3 4.8.12 stalls without it); add `--noincr` per job when
+  wide datapaths make incremental z3 crawl (the DMA jobs).
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py` — change both together.

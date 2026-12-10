@@ -3,6 +3,9 @@
 #
 #   uet_csr          AXI4-Lite handshake + register-file semantics
 #   uet_pds_tracker  PSN-scoreboard invariants (no skipped PSNs, exact SACK)
+#   uet_axi_dma_wr   AXI4 write-master rules, 4 KB split, packet accounting
+#   uet_axi_dma_wr_data  same DMA, -D FV_DMA_DATA: exact WSTRB + payload byte
+#                    placement (one-hot payload, see uet_axi_dma_wr_props.svh)
 #
 # Each job runs three passes on the same SMT2 model:
 #   bmc    bounded model check from reset           (DEPTH_BMC cycles)
@@ -12,7 +15,8 @@
 # Engine: yosys + yosys-smtbmc (both ship in Ubuntu's `yosys` package) — the
 # same engine SymbiYosys' smtbmc mode drives — and z3. `--unroll` matters:
 # Ubuntu 24.04's z3 4.8.12 stalls on smtbmc's default uninterpreted-function
-# encoding of these models; unrolled, each job takes seconds.
+# encoding of these models; unrolled, each job takes seconds. The DMA jobs
+# also need --noincr (see SMTOPTS_* below).
 #
 # rtl/ is read through yosys_compat.py (Yosys 0.33's SV frontend has no
 # `import pkg::*`); the copies land in build/src, rtl/ is never touched.
@@ -34,7 +38,21 @@ REPO    := $(abspath ../..)
 RTL     := $(REPO)/rtl
 BUILD   := build
 
-JOBS    := uet_csr uet_pds_tracker
+JOBS    := uet_csr uet_pds_tracker uet_axi_dma_wr uet_axi_dma_wr_data
+
+# A job proves module MOD_<job> (default: the job name) with harness
+# fv_<MOD>.sv; DEFS_<job> adds read_verilog defines, CHPARAM_<job> a chparam.
+MOD_uet_axi_dma_wr_data    := uet_axi_dma_wr
+# DMA longest descriptor: 9000 B (jumbo) for control; data job stays at 256 B
+DEFS_uet_axi_dma_wr        := -D FV_DMA_MAXLEN=9000
+DEFS_uet_axi_dma_wr_data   := -D FV_DMA_DATA -D FV_DMA_MAXLEN=256
+mod = $(or $(MOD_$(1)),$(1))
+# z3 in incremental mode drops to its slow general core on the DMA models;
+# --noincr (restart per check, full bit-vector pipeline) takes the control job
+# from ~3 min to ~20 s and is what lets the data job finish at all. The CSR /
+# tracker jobs are a little faster incremental, so it is per job.
+SMTOPTS_uet_axi_dma_wr      := --noincr
+SMTOPTS_uet_axi_dma_wr_data := --noincr
 
 CHPARAM_uet_pds_tracker    := chparam -set FV_WIN $(FV_WIN) fv_uet_pds_tracker;
 
@@ -44,6 +62,12 @@ DEPTH_COV_uet_csr          := 16
 DEPTH_BMC_uet_pds_tracker  := 12
 DEPTH_IND_uet_pds_tracker  := 3
 DEPTH_COV_uet_pds_tracker  := 8
+DEPTH_BMC_uet_axi_dma_wr   := 6
+DEPTH_IND_uet_axi_dma_wr   := 4
+DEPTH_COV_uet_axi_dma_wr   := 12
+DEPTH_BMC_uet_axi_dma_wr_data := 6
+DEPTH_IND_uet_axi_dma_wr_data := 2
+DEPTH_COV_uet_axi_dma_wr_data := 0
 
 .PHONY: all bmc prove cover clean $(addprefix bmc-,$(JOBS)) \
         $(addprefix prove-,$(JOBS)) $(addprefix cover-,$(JOBS))
@@ -58,32 +82,34 @@ cover: $(addprefix cover-,$(JOBS))
 # rtl/ -> Yosys-readable copies (imports stripped, package names qualified)
 $(BUILD)/src.stamp: yosys_compat.py $(wildcard $(RTL)/*.sv)
 	$(PYTHON) yosys_compat.py $(RTL)/uet_pkg.sv $(BUILD)/src \
-	    $(RTL)/uet_csr.sv $(RTL)/uet_pds_tracker.sv
+	    $(RTL)/uet_csr.sv $(RTL)/uet_pds_tracker.sv $(RTL)/uet_axi_dma_wr.sv
 	@touch $@
 
-$(BUILD)/fv_%.smt2: fv_%.sv $(BUILD)/src.stamp
+$(BUILD)/fv_%.smt2: $(BUILD)/src.stamp $(wildcard fv_*.sv *.svh)
 	$(YOSYS) -q -l $(BUILD)/fv_$*.yosys.log -p "\
-	    read_verilog -sv -formal -D FORMAL -I$(BUILD)/src $(BUILD)/src/$*.sv fv_$*.sv; \
-	    $(CHPARAM_$*) prep -top fv_$*; async2sync; dffunmap; \
+	    read_verilog -sv -formal -D FORMAL $(DEFS_$*) -I$(BUILD)/src -I$(CURDIR) \
+	        $(BUILD)/src/$(call mod,$*).sv fv_$(call mod,$*).sv; \
+	    $(CHPARAM_$*) prep -top fv_$(call mod,$*); async2sync; dffunmap; \
 	    write_smt2 -wires $@"
 
 $(addprefix bmc-,$(JOBS)): bmc-%: $(BUILD)/fv_%.smt2
 	@echo "[FORMAL] $*: bmc depth $(DEPTH_BMC_$*)"
-	@$(SMTBMC) -s $(SOLVER) $(SMTOPTS) --presat -t $(DEPTH_BMC_$*) \
+	@$(SMTBMC) -s $(SOLVER) $(SMTOPTS) $(SMTOPTS_$*) --presat -t $(DEPTH_BMC_$*) \
 	    --dump-vcd $(BUILD)/$*_bmc.vcd $< > $(BUILD)/$*_bmc.log 2>&1 \
 	  && echo "[FORMAL] $*: bmc PASS" \
 	  || { tail -20 $(BUILD)/$*_bmc.log; echo "[FORMAL] $*: bmc FAIL (trace $(BUILD)/$*_bmc.vcd)"; exit 1; }
 
 $(addprefix prove-,$(JOBS)): prove-%: $(BUILD)/fv_%.smt2
 	@echo "[FORMAL] $*: k-induction depth $(DEPTH_IND_$*)"
-	@$(SMTBMC) -s $(SOLVER) $(SMTOPTS) -i -t $(DEPTH_IND_$*) \
+	@$(SMTBMC) -s $(SOLVER) $(SMTOPTS) $(SMTOPTS_$*) -i -t $(DEPTH_IND_$*) \
 	    --dump-vcd $(BUILD)/$*_ind.vcd $< > $(BUILD)/$*_ind.log 2>&1 \
 	  && echo "[FORMAL] $*: prove PASS (unbounded)" \
 	  || { tail -20 $(BUILD)/$*_ind.log; echo "[FORMAL] $*: induction FAIL (trace $(BUILD)/$*_ind.vcd)"; exit 1; }
 
 $(addprefix cover-,$(JOBS)): cover-%: $(BUILD)/fv_%.smt2
-	@echo "[FORMAL] $*: cover depth $(DEPTH_COV_$*)"
-	@$(SMTBMC) -s $(SOLVER) $(SMTOPTS) -c -t $(DEPTH_COV_$*) \
+	@if [ "$(DEPTH_COV_$*)" = "0" ]; then echo "[FORMAL] $*: cover n/a (covered by its control job)"; exit 0; fi; \
+	echo "[FORMAL] $*: cover depth $(DEPTH_COV_$*)"; \
+	$(SMTBMC) -s $(SOLVER) $(SMTOPTS) $(SMTOPTS_$*) -c -t $(DEPTH_COV_$*) \
 	    --dump-vcd $(BUILD)/$*_cover%.vcd $< > $(BUILD)/$*_cover.log 2>&1 \
 	  && echo "[FORMAL] $*: cover PASS (all reached)" \
 	  || { tail -20 $(BUILD)/$*_cover.log; echo "[FORMAL] $*: cover FAIL"; exit 1; }

@@ -111,7 +111,7 @@ Done since, per `../DV_STANDARDS.md`:
    residual is unreachable `default:` safety states.
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
-   k-induction (unbounded proof) and cover for two blocks.
+   k-induction (unbounded proof) and cover for three blocks.
    - `uet_csr` (`fv_uet_csr.sv`): a legal AXI4-Lite manager is assumed; proved
      — reset values, B/R held and stable until accepted, OKAY responses,
      `AWREADY == WREADY`, exactly one B per write / one R per read with at most
@@ -128,12 +128,36 @@ Done since, per `../DV_STANDARDS.md`:
      window bit 0 always clear. Proved on a `WIN = 32` instance of the
      parametric RTL (`make formal FV_WIN=64` also passes, ~2 min); the bridge's
      `WIN = 256` is out of z3's reach.
+   - `uet_axi_dma_wr` — properties in `dv/formal/uet_axi_dma_wr_props.svh`
+     (`include`d by the RTL under `ifdef FORMAL`, since Yosys 0.33 has no
+     hierarchical references); environment in `fv_uet_axi_dma_wr.sv` (AXI4
+     slave with free AWREADY/WREADY back-pressure and B only after WLAST,
+     AXI4-Stream payload source, descriptor only while idle, length ≤ 9000 B).
+     Two jobs:
+     - *control* (payload pinned to 0 — it never steers control): AW/W held
+       stable until accepted; AWSIZE 64 B / INCR, AWLEN ≤ 63; no burst
+       crosses 4 KB; one burst in flight (next AW only after B); exactly
+       AWLEN+1 W beats with WLAST on the last; every beat strobes ≥ 1 byte;
+       bursts address-contiguous from the descriptor address; `busy` exactly
+       while a commit is owed; one commit per descriptor, after the last B,
+       with its PSN, after exactly ⌈(addr%64+len)/64⌉ W beats and ⌈len/64⌉
+       payload beats; never over-pulls payload.
+     - *data* (`FV_DMA_DATA`, payload values free, length ≤ 256 B): WSTRB lane
+       j of the span is set iff `addr ≤ base+j < addr+len`; any strobed W byte
+       in lane k equals payload byte `64g + k − addr%64` (from the current or
+       previous payload beat; the carry register is shadowed). With the
+       contiguous-burst result this is "payload byte i lands at addr + i".
    - All covers reachable; mutation-checked (dropping the CSR's
-     "no AR while R pending" guard, a popcount advance and a missing window check
-     are each caught).
+     "no AR while R pending" guard, a popcount advance, a missing window check,
+     a 4 KB off-by-one, an early WLAST, committing without waiting for B, an
+     unstrobed first byte and a carry shift off by one byte are each caught).
+   - Runtime ≈ 7 min for all four jobs. The DMA jobs need smtbmc `--noincr`:
+     z3 4.8.12 in incremental mode is far slower on them.
 
-Still to do: formal on the parser / DMA engine (AXI4-MM write-master rules,
-4 KB split); a CSR exposing the live `base_psn` / commit count.
+Still to do: formal on the RX parser (header validation, realignment); a CSR
+exposing the live `base_psn` / commit count. Known edge: the DMA's 32-bit
+`total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are
+bounded by `MR_LEN`; the proof assumes ≤ 9000 B).
 
 ## 5. Open points
 

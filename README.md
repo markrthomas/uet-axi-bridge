@@ -39,7 +39,7 @@ make sim        # cocotb directed bench on Icarus
 make regress    # lint + sim (the fast gate)
 make stress     # randomized cocotb bench vs. a Python golden model
 make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
-make formal     # BMC + k-induction + cover: CSR AXI4-Lite, PSN scoreboard
+make formal     # BMC + k-induction + cover: CSR, PSN scoreboard, DMA (~7 min)
 make ci         # regress + coverage + formal
 ```
 
@@ -63,9 +63,12 @@ golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
 coverage** via a Verilator `--coverage` C++ harness.
 
 `make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's
-AXI4-Lite slave behaviour and register semantics, and the PSN scoreboard's
+AXI4-Lite slave behaviour and register semantics; the PSN scoreboard's
 invariants (exact SACK, never ACKs past an uncommitted PSN, progress,
-out-of-window no-op) for an arbitrary PSN; every cover is reachable.
+out-of-window no-op) for an arbitrary PSN; and the DMA write engine's AXI4
+write-master rules (stability, 4 KB split, WLAST/beat counts, one burst in
+flight, contiguous bursts, one commit per packet after the last B) plus exact
+WSTRB and payload-byte placement with free data. Every cover is reachable.
 
-**Next:** formal on the parser / DMA write engine; a CSR exposing the live
-`base_psn`. See `docs/PLAN.md`.
+**Next:** formal on the RX parser; a CSR exposing the live `base_psn`. See
+`docs/PLAN.md`.
