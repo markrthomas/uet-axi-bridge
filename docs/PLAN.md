@@ -154,6 +154,15 @@ Done since, per `../DV_STANDARDS.md`:
    - Runtime ≈ 7 min for all four jobs. The DMA jobs need smtbmc `--noincr`:
      z3 4.8.12 in incremental mode is far slower on them.
 
+9. **Waves** — `WAVES=1` on the cocotb bench dumps a per-test VCD of the whole
+   design (`dv/waves/wave_dump.sv`, own `wave_build/`); `dv/waves/` holds a
+   generated, grouped GTKWave session per directed test, plus `vlt.gtkw` for
+   the Verilator harness FST trace (`make trace`). `make wave-check-all` (in
+   `make ci` and CI) re-dumps every test and checks that each session's signals
+   exist, that the test's key handshakes happen (minimum edge / change counts
+   per test), and, with `gtkwave` + `xvfb-run`, that GTKWave resolves every
+   trace headless.
+
 Still to do: formal on the RX parser (header validation, realignment); a CSR
 exposing the live `base_psn` / commit count. Known edge: the DMA's 32-bit
 `total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are

@@ -16,6 +16,8 @@ block. This inherits the workspace SOPs in `../CLAUDE.md` and the DV standard in
 rtl/        uet_pkg.sv, uet_csr.sv, uet_rx_parser.sv, uet_axi_bridge.sv (top)
 dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
 dv/formal/  yosys-smtbmc proofs (fv_*.sv harnesses, uet_axi_dma_wr_props.svh)
+dv/waves/   WAVES=1 dump module, per-test GTKWave sessions, wave_check.py
+dv/verilator/ Verilator coverage harness (sim_main.cpp); `trace` = FST build
 dv/uvm/     (reserved) UVM bench
 docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 ```
@@ -30,7 +32,10 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
 | `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs) (`dv/formal/`) |
-| `make ci` | `regress` + `coverage` + `formal` |
+| `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
+| `make wave-check-all` | dump + check all 11 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
+| `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
+| `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` |
 | `make clean` | remove build artifacts |
 
 ## Status (v1 datapath complete)
@@ -73,5 +78,11 @@ Next (see `docs/PLAN.md`): formal on the RX parser; a CSR for the current
   hierarchical references; write package names qualified in them). Run smtbmc
   with `--unroll` (z3 4.8.12 stalls without it); add `--noincr` per job when
   wide datapaths make incremental z3 crawl (the DMA jobs).
+- Waves / debug (DV env map for agents): `WAVES=1` on any cocotb run
+  (`make -C dv/cocotb sim WAVES=1 TESTCASE=test_<x>`) dumps the whole design to
+  `dv/cocotb/wave_build/<TESTCASE|all>.vcd` (`WAVE_FILE=` overrides), built in
+  its own `wave_build/`. The Verilator trace build is `make trace`. Sessions are
+  generated: edit the signal / activity table in `dv/waves/wave_check.py`, run
+  `python3 dv/waves/wave_check.py gen`, commit the `.gtkw` files with it.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py` — change both together.
