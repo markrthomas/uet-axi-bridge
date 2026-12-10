@@ -64,14 +64,13 @@ module uet_csr
   logic wr_fire;
   assign wr_fire = s_axil_awready & s_axil_awvalid & s_axil_wready & s_axil_wvalid;
 
-  // byte-strobed write helper
-  function automatic logic [31:0] wr_bytes(input logic [31:0] cur,
-                                           input logic [31:0] wd,
-                                           input logic [3:0]  be);
-    logic [31:0] r;
+  // byte-strobed write helper (Verilog-2005 function form so the open-source
+  // Yosys frontend used by `make formal` can read it, too)
+  function automatic [31:0] wr_bytes(input [31:0] cur,
+                                     input [31:0] wd,
+                                     input [3:0]  be);
     for (int b = 0; b < 4; b++)
-      r[8*b +: 8] = be[b] ? wd[8*b +: 8] : cur[8*b +: 8];
-    return r;
+      wr_bytes[8*b +: 8] = be[b] ? wd[8*b +: 8] : cur[8*b +: 8];
   endfunction
 
   always_ff @(posedge clk) begin
@@ -210,5 +209,17 @@ module uet_csr
       end
     end
   end
+
+`ifdef FORMAL
+  // Internal-state invariants that make the interface proof in
+  // dv/formal/fv_uet_csr.sv k-inductive (the harness can't see internals).
+  // aw_en is low exactly while a write is being accepted or answered.
+  reg f_past_valid = 1'b0;
+  always @(posedge clk) f_past_valid <= 1'b1;
+  always @(*) if (f_past_valid && rst_n) begin
+    assert (aw_en == !(s_axil_awready || s_axil_bvalid));
+    assert (!(s_axil_arready && s_axil_rvalid));
+  end
+`endif
 
 endmodule

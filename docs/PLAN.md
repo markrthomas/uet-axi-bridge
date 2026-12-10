@@ -37,7 +37,7 @@ Single clock `clk`, active-low synchronous reset `rst_n`.
 | 2 | `uet_rx_parser.sv` | outer + UET PDS/SES parse, validation, write descriptor, payload realign + stream (backpressure) | **done** |
 | 2 | — payload realignment | fixed 2-beat barrel shift onto byte-0 | **done** (in parser) |
 | 3 | `uet_axi_dma_wr.sv` | AXI4-MM write engine: AW/W/B, lane shift, 4 KB split, `wstrb`, single-outstanding, commit pulse | **done** |
-| 4 | `uet_pds_tracker.sv` | 256-bit PSN sliding-window scoreboard, cumulative ACK advance | **done** |
+| 4 | `uet_pds_tracker.sv` | PSN sliding-window scoreboard (parametric `WIN`, 256 in the bridge), cumulative ACK advance | **done** |
 | 4 | `uet_tx_framer.sv` | build + send 64 B UET ACK frames (swap MAC/IP/UDP, SACK bitmap) | **done** |
 | — | `uet_axi_bridge.sv` | top-level structural wrapper | **done** (all six modules wired) |
 
@@ -110,8 +110,30 @@ Done since, per `../DV_STANDARDS.md`:
    Current line coverage **98.3 %** (532/541), well above the 80 % floor; the
    residual is unreachable `default:` safety states.
 
-Still to do: SymbiYosys `formal` for the CSR AXI4-Lite handshake and the
-PSN-scoreboard invariants (currently an n/a stub).
+8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
+   k-induction (unbounded proof) and cover for two blocks.
+   - `uet_csr` (`fv_uet_csr.sv`): a legal AXI4-Lite manager is assumed; proved
+     — reset values, B/R held and stable until accepted, OKAY responses,
+     `AWREADY == WREADY`, exactly one B per write / one R per read with at most
+     one of each outstanding, a presented request is accepted within one idle
+     cycle, byte-strobed register writes land exactly and registers otherwise
+     hold, `CTRL.soft_reset` is a one-cycle pulse, reads return the register
+     value at acceptance (`ID`, unmapped → 0).
+   - `uet_pds_tracker` (`fv_uet_pds_tracker.sv`): a symbolic PSN tracked by an
+     independent model proves, for every PSN — SACK bit set iff committed, the
+     cumulative ACK never moves past an uncommitted PSN, committing the oldest
+     missing PSN always advances it, out-of-window commits are no-ops, one ACK
+     per commit, soft reset reloads `BASE_PSN`; in-RTL `ifdef FORMAL`
+     invariants pin `ack_cum_psn == base_psn`, `ack_sack ==` the live window,
+     window bit 0 always clear. Proved on a `WIN = 32` instance of the
+     parametric RTL (`make formal FV_WIN=64` also passes, ~2 min); the bridge's
+     `WIN = 256` is out of z3's reach.
+   - All covers reachable; mutation-checked (dropping the CSR's
+     "no AR while R pending" guard, a popcount advance and a missing window check
+     are each caught).
+
+Still to do: formal on the parser / DMA engine (AXI4-MM write-master rules,
+4 KB split); a CSR exposing the live `base_psn` / commit count.
 
 ## 5. Open points
 

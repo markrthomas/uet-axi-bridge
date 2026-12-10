@@ -15,6 +15,7 @@ block. This inherits the workspace SOPs in `../CLAUDE.md` and the DV standard in
 ```
 rtl/        uet_pkg.sv, uet_csr.sv, uet_rx_parser.sv, uet_axi_bridge.sv (top)
 dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
+dv/formal/  yosys-smtbmc proofs (fv_uet_csr.sv, fv_uet_pds_tracker.sv)
 dv/uvm/     (reserved) UVM bench
 docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 ```
@@ -28,7 +29,7 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
-| `make formal` | n/a stub (SymbiYosys CSR + PSN invariants, next) |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker` (`dv/formal/`) |
 | `make ci` | `regress` + `coverage` + `formal` |
 | `make clean` | remove build artifacts |
 
@@ -46,9 +47,12 @@ Also green: `make stress` (seeded random cocotb bench vs. a Python golden
 memory + PSN-scoreboard model) and `make coverage` (Verilator `--coverage` C++
 harness in `dv/verilator/`, `coverage.info`/lcov at repo root, 98.3 % line).
 
-Next (see `docs/PLAN.md`): `formal` (SymbiYosys — CSR handshake + PSN-scoreboard
-invariants); still an n/a stub today. A CSR for the current `base_psn` / commit
-count could be surfaced for software.
+Also green: `make formal` — unbounded proofs (k-induction) for the CSR AXI4-Lite
+slave + register semantics and the PSN-scoreboard invariants (tracker proved at
+`WIN = 32`; the RTL is parametric, the bridge uses 256), all covers reached.
+
+Next (see `docs/PLAN.md`): formal on the parser / DMA engine; a CSR for the
+current `base_psn` / commit count.
 
 ## Conventions
 
@@ -56,5 +60,11 @@ count could be surfaced for software.
   single `_unused` reduction, not blanket `lint_off`.
 - cocotb/Icarus is the OSS gate (cocotb 1.9.2, pinned in `../dv_env.mk`); hand-
   rolled BFMs, no `cocotbext-axi`.
+- Formal uses the stock Ubuntu `yosys` 0.33 frontend: it has no `import pkg::*`
+  (`dv/formal/yosys_compat.py` strips it and qualifies package names into
+  `dv/formal/build/src`) and no `return` / `T'(x)` with a parameter `T`, so keep
+  RTL functions Verilog-2005 style and spell parameter-width constants with
+  replication. In-RTL invariants go under `ifdef FORMAL` (Verilator/Icarus
+  never define it). Run smtbmc with `--unroll` — z3 4.8.12 stalls without it.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py` — change both together.
