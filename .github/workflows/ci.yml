@@ -93,10 +93,10 @@ jobs:
             python3 zlib1g-dev
           git clone --depth 1 -b "$VERILATOR_REF" https://github.com/verilator/verilator /tmp/vsrc
           cd /tmp/vsrc && autoconf && ./configure --prefix="$HOME/verilator" && make -j"$(nproc)" && make install
-      - name: z3 (Verilator solves randomize() constraints at run time with it)
+      - name: Run-time deps (z3 = Verilator's randomize() solver; ccache = the cached build's compiler wrapper)
         run: |
           sudo apt-get update
-          sudo apt-get install -y z3
+          sudo apt-get install -y z3 ccache
       - name: Tool versions
         run: |
           echo "$HOME/verilator/bin" >> "$GITHUB_PATH"
