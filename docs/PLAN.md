@@ -198,21 +198,36 @@ Done since, per `../DV_STANDARDS.md`:
     of commits, `EXP_PSN` returning `BASE_PSN`). cocotb:
     `test_csr_live_status`.
 
-Still to do: an abort path for truncated frames (open points). Known edge: the DMA's 32-bit
+11. **Truncated-frame abort** — the parser counts each frame's real bytes
+    (TKEEP on the TLAST beat); an accepted frame that ends before
+    `74 + length` bytes is emitted as far as it goes, then the parser holds
+    `pl_abort` until the DMA is idle and pulses `trunc_err` (`STATUS[3]`).
+    The DMA, once aborted, sends the beats it was waiting for as zero-strobe W
+    beats (a beat already presented keeps its strobes; an AW already
+    presented completes), issues no burst after the next B, and skips the
+    commit: no ACK, so the sender retransmits. Formal: `uet_rx_parser_any`
+    (no well-formed assumption) proves `trunc_err` exactly for short accepted
+    frames, no input / output while aborting, the abort held until the DMA is
+    idle and released after, and that the parser is idle again only once
+    the payload is out or aborted; the DMA job proves no commit and no new AW
+    after an abort, no waiting on payload, and AXI stability across it.
+    Mutation-checked (parser: no abort after a short flush, TKEEP ignored,
+    abort released early, short check off by a byte; DMA: zero-filling a
+    presented beat, committing, more bursts, waiting on payload). cocotb
+    `test_rx_truncated_frame`: three cut points, with and without AXI
+    back-pressure; it hung the bridge before.
+
+Known edge: the DMA's 32-bit
 `total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are
 bounded by `MR_LEN`; the proof assumes ≤ 9000 B).
 
 ## 5. Open points
 
-- **Truncated frames still hang the DMA.** The parser sends the write
-  descriptor at beat 1, before the frame's end is seen. With the IPv4-length
-  check a *crafted* length mismatch is rejected, but a frame the MAC cuts
-  short of its own IPv4 length (link error, MAC truncation) still leaves the
-  DMA owed payload: it never commits, stays busy, and the parser admits no
-  further packet until soft reset. `make -C dv/formal finding-uet_rx_parser_trunc`
-  reproduces it (passes while the counterexample exists). A fix needs an
-  abort path: the parser flags early TLAST, the DMA stops writing and drops
-  the commit (memory already written stays written) — or store-and-forward.
+- **Aborted packets may leave partial writes** inside their own target range
+  (the bytes the short frame did carry, plus zero-strobe beats that write
+  nothing). RDMA-Write semantics allow it (the buffer is undefined until the
+  ACK) and the retransmission overwrites it. A store-and-forward design would
+  avoid it at the cost of a packet buffer.
 
 - **UET header layout** is a documented v1 subset modeled on the public UET
   structure (PDS precedes SES; per-packet PSN; SES carries opcode / msg-id /

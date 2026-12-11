@@ -72,7 +72,8 @@ module uet_axi_bridge #(
   logic [63:0] cfg_mr_base;
   logic [31:0] cfg_mr_len, cfg_mr_rkey;
   logic [15:0] cfg_base_psn;
-  logic        sts_rx_pkt_inc, sts_rkey_err, sts_bounds_err, sts_busy, rx_busy;
+  logic        sts_rx_pkt_inc, sts_rkey_err, sts_bounds_err, sts_trunc_err;
+  logic        sts_busy, rx_busy;
 
   // parser -> DMA
   uet_pkg::wr_desc_t             rx_desc;
@@ -81,7 +82,7 @@ module uet_axi_bridge #(
   logic                          dma_busy;
   logic [DATA_W-1:0]             pl_tdata;
   logic [KEEP_W-1:0]             pl_tkeep;
-  logic                          pl_tvalid, pl_tready, pl_tlast;
+  logic                          pl_tvalid, pl_tready, pl_tlast, pl_abort;
   logic                          commit_valid;
   logic [15:0]                   commit_psn;
 
@@ -120,6 +121,7 @@ module uet_axi_bridge #(
     .sts_rx_pkt_inc (sts_rx_pkt_inc),
     .sts_rkey_err   (sts_rkey_err),
     .sts_bounds_err (sts_bounds_err),
+    .sts_trunc_err  (sts_trunc_err),
     .sts_commit_inc (commit_valid),
     .sts_exp_psn    (pds_base_psn)
   );
@@ -148,7 +150,9 @@ module uet_axi_bridge #(
     .rx_pkt_inc       (sts_rx_pkt_inc),
     .rkey_err         (sts_rkey_err),
     .bounds_err       (sts_bounds_err),
-    .busy             (rx_busy)
+    .busy             (rx_busy),
+    .trunc_err        (sts_trunc_err),
+    .pl_abort         (pl_abort)
   );
 
   // ACTIVE reflects a packet in the parser or a write still in flight
@@ -165,6 +169,7 @@ module uet_axi_bridge #(
     .s_pl_tvalid   (pl_tvalid),
     .s_pl_tready   (pl_tready),
     .s_pl_tlast    (pl_tlast),
+    .pl_abort      (pl_abort),
     .m_axi_awaddr  (m_axi_awaddr),
     .m_axi_awlen   (m_axi_awlen),
     .m_axi_awsize  (m_axi_awsize),

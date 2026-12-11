@@ -38,6 +38,7 @@ module fv_uet_csr (
     input  wire        sts_rx_pkt_inc,
     input  wire        sts_rkey_err,
     input  wire        sts_bounds_err,
+    input  wire        sts_trunc_err,
     input  wire        sts_commit_inc,
     input  wire [15:0] sts_exp_psn
 );
@@ -62,6 +63,7 @@ module fv_uet_csr (
       .cfg_mr_rkey(cfg_mr_rkey), .cfg_base_psn(cfg_base_psn),
       .sts_busy(sts_busy), .sts_rx_pkt_inc(sts_rx_pkt_inc),
       .sts_rkey_err(sts_rkey_err), .sts_bounds_err(sts_bounds_err),
+      .sts_trunc_err(sts_trunc_err),
       .sts_commit_inc(sts_commit_inc), .sts_exp_psn(sts_exp_psn));
 
   // ---- start in reset -------------------------------------------------------

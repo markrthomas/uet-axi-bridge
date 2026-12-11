@@ -99,6 +99,12 @@ uet_axi_bridge.sts_rx_pkt_inc
 uet_axi_bridge.sts_rkey_err
 @28
 uet_axi_bridge.sts_bounds_err
+@22
+uet_axi_bridge.u_rx_parser.fbytes[32:0]
+@28
+uet_axi_bridge.sts_trunc_err
+@28
+uet_axi_bridge.pl_abort
 @1000200
 -RX parser
 @800200
@@ -125,6 +131,10 @@ uet_axi_bridge.u_dma.total_beats[31:0]
 uet_axi_bridge.u_dma.g[31:0]
 @22
 uet_axi_bridge.u_dma.burst_rem[7:0]
+@28
+uet_axi_bridge.u_dma.abort_q
+@28
+uet_axi_bridge.u_dma.zfill
 @1000200
 -DMA state
 @800200

@@ -41,7 +41,7 @@ make stress     # randomized cocotb bench vs. a Python golden model
 make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
 make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser (~8 min)
 make waves      # dump test_ooo_delivery + open dv/waves/ooo_delivery.gtkw
-make wave-<t>   # same for any directed test; wave-check-all checks all 14
+make wave-<t>   # same for any directed test; wave-check-all checks all 15
 make trace      # Verilator harness FST trace (dv/verilator/trace.fst)
 make ci         # regress + coverage + formal + wave-check-all
 ```
@@ -66,12 +66,13 @@ load check uses `gtkwave` + `xvfb` when present. BFMs are hand-rolled (no
 bounds validation + payload realignment + streaming), AXI4-MM DMA write engine
 (lane placement for unaligned offsets, 4 KB-boundary burst splitting, `wstrb`),
 256-bit PSN scoreboard, and TX ACK framer; CSRs expose the live next-expected
-PSN (`EXP_PSN`) and a commit count. `make regress` runs 14 cocotb tests:
+PSN (`EXP_PSN`) and a commit count; truncated frames are aborted without an
+ACK. `make regress` runs 15 cocotb tests:
 CSR smoke, RX validation (incl. a wrapping offset and an IPv4/SES length
 mismatch), soft reset, in-order placement (1 B–1000 B), unaligned
 offsets, 4 KB split, AXI/RX backpressure, in-order ACK with address swap, and
 the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5),
-and the live-status CSRs.
+the live-status CSRs, and truncated-frame aborts.
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
 golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
@@ -92,9 +93,13 @@ Every cover is reachable.
 The RX-parser proof found two RTL bugs, both fixed: a bounds check that wrapped
 at 2^64 (a crafted `ses.offset` could make the DMA write outside the memory
 region) and a deadlock on packets whose `ses.length` exceeds their real
-payload (now rejected when the IPv4 total length disagrees). **Known
-limitation:** a frame the MAC itself truncates below its IPv4 length can still
-leave the DMA waiting; `make -C dv/formal finding-uet_rx_parser_trunc`
-reproduces it (see `docs/PLAN.md`, open points).
+payload (now rejected when the IPv4 total length disagrees).
 
-**Next:** an abort path for truncated frames. See `docs/PLAN.md`.
+**Truncated frames** (the MAC cuts a frame short of its own headers) are
+aborted: the parser counts the frame's real bytes, and when an accepted frame
+ends short it holds an abort to the DMA, which finishes any burst in flight
+with zero-strobe beats, issues no more and skips the commit, so no ACK goes
+out and the sender retransmits; `STATUS.TRUNC_ERR` is set. Proved for any
+frame (`uet_rx_parser_any`, DMA abort properties) and run end to end in
+`test_rx_truncated_frame` (three cut points, with and without AXI
+back-pressure), which hung the bridge before.

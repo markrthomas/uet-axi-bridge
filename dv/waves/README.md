@@ -14,14 +14,14 @@
 ```
 make waves                 # = wave-ooo_delivery (every datapath + 4 ACKs)
 make wave-<test>           # dump test_<test>, check its session, open GTKWave if DISPLAY
-make wave-check-all        # dump + check all 14 sessions, no GUI (part of `make ci` / CI)
+make wave-check-all        # dump + check all 15 sessions, no GUI (part of `make ci` / CI)
 make trace                 # Verilator harness -> dv/verilator/trace.fst, checked vs vlt.gtkw
 make -C dv/cocotb sim WAVES=1 TESTCASE=test_<x>   # just the dump, any cocotb test
 ```
 
 `<test>`: `csr_smoke rx_accept rx_rkey_error rx_bounds_error rx_bounds_wrap
 rx_iplen_mismatch soft_reset write_sizes write_unaligned write_4k_split
-write_backpressure ack_inorder csr_live_status ooo_delivery`.
+write_backpressure ack_inorder csr_live_status rx_truncated_frame ooo_delivery`.
 
 Dumps: `dv/cocotb/wave_build/test_<test>.vcd` (`WAVE_FILE=` overrides). `WAVES=1`
 builds in `dv/cocotb/wave_build/`, separate from the gate's `sim_build/`, so

@@ -20,10 +20,13 @@
 //     only on the last, TKEEP all ones except the last beat (length mod 64).
 //   Packet framing — every packet is consumed through its TLAST; a runt
 //     (TLAST on beat 0) raises nothing.
-//   With FV_RX_WELLFORMED (an accepted packet carries exactly 74 + length
-//   bytes): the parser has emitted the whole payload by the time it is idle
-//   again, and every kept byte of output beat j lane k (k arbitrary) is packet
-//   byte 74 + 64j + k.
+//   Truncated frames — trunc_err fires exactly for an accepted frame whose
+//     real size (TKEEP on its TLAST beat) is below 74 + length, after the
+//     beats it can fill; then pl_abort holds, with no input or output, until
+//     the DMA is idle, and drops when it is. So for any frame the parser is
+//     only idle again once the payload is out or aborted.
+//   With FV_RX_WELLFORMED (the MAC delivers each frame whole): every kept
+//   byte of output beat j lane k (k arbitrary) is packet byte 74 + 64j + k.
 // =============================================================================
 
 `ifndef FV_RX_MAXLEN
@@ -43,6 +46,17 @@
   reg  [31:0]  f_len;           // its SES length
   reg          f_pl_open;       // accepted payload not yet fully emitted
   reg  [15:0]  f_out_n;         // payload beats emitted for it
+  reg  [32:0]  f_fbytes;        // real bytes of this frame so far
+  reg          f_shortp;        // accepted frame ended short, abort not yet given
+
+  // bytes an input beat carries (TKEEP counts on the TLAST beat only)
+  function automatic [6:0] f_kc(input [63:0] k);
+    integer i;
+    f_kc = 7'd0;
+    for (i = 0; i < 64; i = i + 1) f_kc = f_kc + {6'd0, k[i]};
+  endfunction
+  wire [6:0]  f_bb      = s_axis_rx_tlast ? f_kc(s_axis_rx_tkeep) : 7'd64;
+  wire [32:0] f_fb_now  = ((f_in_n == 16'd0) ? 33'd0 : f_fbytes) + {26'd0, f_bb};
 
   // spec decode of the header: packet byte k (< 128) from {beat 1, beat 0}
   wire [1023:0] f_pk = {s_axis_rx_tdata, f_b0};       // valid on the beat-1 cycle
@@ -79,9 +93,17 @@
   always @(posedge clk) begin
     if (!rst_n) begin
       f_in_n <= 16'd0; f_acc <= 1'b0; f_pl_open <= 1'b0; f_out_n <= 16'd0;
+      f_fbytes <= 33'd0; f_shortp <= 1'b0;
     end else begin
       if (f_in_hs) begin
         if (f_in_n == 16'd0) f_b0 <= s_axis_rx_tdata;
+        f_fbytes <= f_fb_now;
+        // an accepted packet's frame ends short of 74 + length bytes
+        if (s_axis_rx_tlast &&
+            ((f_beat1 && f_fmt && f_rkok && f_bdok && f_hlen != 32'd0 &&
+              f_fb_now < {1'b0, f_hlen} + 33'd74) ||
+             (f_in_n >= 16'd2 && f_acc && f_pl_open && f_fb_now < {1'b0, f_len} + 33'd74)))
+          f_shortp <= 1'b1;
         f_in_n <= s_axis_rx_tlast ? 16'd0 : ((f_in_n == 16'hFFFF) ? f_in_n : f_in_n + 16'd1);
         if (f_beat1) begin
           f_len <= f_hlen;
@@ -96,6 +118,10 @@
       if (f_out_hs) begin
         f_out_n <= f_out_n + 16'd1;
         if (m_pl_tlast) f_pl_open <= 1'b0;
+      end
+      if (trunc_err) begin                    // aborted: nothing more is owed
+        f_pl_open <= 1'b0;
+        f_shortp  <= 1'b0;
       end
     end
   end
@@ -118,15 +144,24 @@
 `ifdef FV_RX_WELLFORMED
   // The MAC delivers each frame whole: 14 + IPv4 total length bytes. For an
   // accepted packet that is 74 + ses.length (the parser checks the two lengths
-  // agree), so TLAST comes on beat (73 + length) / 64. Without this a frame cut
-  // short by the MAC still hangs the DMA: job uet_rx_parser_trunc.
+  // agree), so TLAST comes on beat (73 + length) / 64 and its TKEEP marks the
+  // last ((73 + length) mod 64) + 1 bytes. Job uet_rx_parser_any drops this.
+  wire [6:0] f_lastkeep_live = {1'b0, f_hlen[5:0] + 6'd9} + 7'd1;   // (73+len)%64+1
+  wire [6:0] f_lastkeep      = {1'b0, f_len[5:0]  + 6'd9} + 7'd1;
   always @(*) if (f_past_valid && rst_n && s_axis_rx_tvalid) begin
-    if (f_in_n == 16'd1 && f_fmt && f_rkok && f_bdok && f_hlen != 32'd0)
+    if (f_in_n == 16'd1 && f_fmt && f_rkok && f_bdok && f_hlen != 32'd0) begin
       assume (s_axis_rx_tlast == (f_lastin_live == 32'd1));
-    if (f_in_n >= 16'd2 && f_acc)
+      if (s_axis_rx_tlast) assume (f_kc(s_axis_rx_tkeep) == f_lastkeep_live);
+    end
+    if (f_in_n >= 16'd2 && f_acc) begin
       assume (s_axis_rx_tlast == ({16'd0, f_in_n} == f_lastin));
+      if (s_axis_rx_tlast) assume (f_kc(s_axis_rx_tkeep) == f_lastkeep);
+    end
   end
 `endif
+  // AXI4-Stream: a TLAST beat is packed from lane 0 and carries >= 1 byte
+  always @(*) if (f_past_valid && rst_n && s_axis_rx_tvalid && s_axis_rx_tlast)
+    assume (s_axis_rx_tkeep != 64'd0 && (s_axis_rx_tkeep & (s_axis_rx_tkeep + 64'd1)) == 64'd0);
 
   // ---- assertions --------------------------------------------------------------
   always @(*) if (f_past_valid && rst_n) begin
@@ -155,12 +190,21 @@
     if (m_pl_tvalid && m_pl_tkeep[f_k])
       assert (m_pl_tdata[{f_k, 3'd0} +: 8] == f_exp && (state == S_PAY || f_k < 6'd54));
 `endif
-`ifdef FV_RX_WELLFORMED
-    // the whole payload is out before the parser takes the next packet
-    if (state == S_IDLE) assert (!f_pl_open);
-`elsif FV_RX_TRUNC_CHECK
-    if (state == S_IDLE) assert (!f_pl_open);
-`endif
+    // the payload is out (or aborted) before the parser takes the next packet
+    if (state == S_IDLE) assert (!f_pl_open && !f_shortp);
+    // truncated frames: abort exactly for a short accepted frame
+    if (trunc_err) assert (f_shortp || (f_in_hs && s_axis_rx_tlast && f_in_n >= 16'd2 && f_acc &&
+                                        f_pl_open && f_fb_now < {1'b0, f_len} + 33'd74));
+    if (pl_abort) assert (!m_pl_tvalid && !s_axis_rx_tready && !f_pl_open && busy);
+  end
+
+  always @(posedge clk) if (f_past_valid && rst_n && $past(rst_n)) begin
+    // trunc_err starts the abort; the abort holds until the DMA is idle,
+    // and then ends
+    if ($past(trunc_err)) assert (pl_abort);
+    if ($past(pl_abort && dma_busy)) assert (pl_abort);
+    if ($past(pl_abort && !dma_busy)) assert (!pl_abort);
+    if (pl_abort && !$past(pl_abort)) assert ($past(trunc_err));
   end
 
   always @(posedge clk) if (f_past_valid && rst_n && $past(rst_n)) begin
@@ -171,19 +215,33 @@
 
   // ---- internal invariants (make the above k-inductive) ----------------------
   always @(*) if (f_past_valid && rst_n) begin
-    assert (state <= S_DROP);
-    assert ((state == S_IDLE || state == S_FLUSH) == (f_in_n == 16'd0));
+    assert (state <= S_ABORT);
+    assert ((state == S_IDLE || state == S_FLUSH || state == S_ABORT) == (f_in_n == 16'd0));
+    assert (f_pl_open == (state == S_PAY || state == S_FLUSH));
+    assert (f_shortp == (state == S_FLUSH && short_q));
+    if (state != S_IDLE && state != S_FLUSH && state != S_ABORT) assert (fbytes == f_fbytes);
+    if (state == S_PAY || state == S_FLUSH) assert (len_q == f_len);
+    if (state == S_FLUSH) begin
+      // the frame ended on input beat out_n + 1; short_q says if it was short
+      assert (f_fbytes >  {11'd0, f_out_n + 16'd1, 6'd0} &&
+              f_fbytes <= {11'd0, f_out_n + 16'd2, 6'd0});
+      assert (short_q == (f_fbytes < {1'b0, f_len} + 33'd74));
+    end
+    if (state == S_PAY) assert (f_fbytes == {11'd0, f_in_n, 6'd0} &&
+                                f_fbytes < {1'b0, f_len} + 33'd138 &&
+                                {16'd0, f_out_n} + 32'd1 == {16'd0, f_in_n} - 32'd1);
     assert ((state == S_HDR) == (f_in_n == 16'd1));
-    if (state != S_IDLE && state != S_FLUSH) assert (d0 == f_b0);
+    if (state == S_HDR) assert (f_fbytes == 33'd64);  // one full beat so far
+    if (state != S_IDLE && state != S_FLUSH && state != S_ABORT) assert (d0 == f_b0);
     if (state == S_PAY || state == S_FLUSH) begin
       assert (f_pl_open && f_acc == (state == S_PAY));
       assert (rem == f_len - {f_out_n[9:0], 6'd0} && rem != 32'd0);
+      assert ({16'd0, f_out_n} < f_nbeats);           // payload still owed
       assert (f_len <= `FV_RX_MAXLEN);
     end
 `ifdef FV_RX_WELLFORMED
-    if (state == S_PAY) assert ({16'd0, f_in_n} <= f_lastin && {16'd0, f_out_n} + 32'd1 == {16'd0, f_in_n} - 32'd1);
-    assert (f_pl_open == (state == S_PAY || state == S_FLUSH));
-    if (state == S_FLUSH) assert ({16'd0, f_out_n} + 32'd1 == f_nbeats);
+    if (state == S_PAY) assert ({16'd0, f_in_n} <= f_lastin);
+    if (state == S_FLUSH) assert ({16'd0, f_out_n} + 32'd1 == f_nbeats && !short_q);
     if (state == S_PAY || state == S_FLUSH) assert (dprev == f_prev);   // carry register
 `endif
   end
@@ -198,4 +256,9 @@
     cover (bounds_err);
     cover (f_in_hs && s_axis_rx_tlast && f_in_n == 16'd0);             // runt
     cover (f_in_hs && s_axis_rx_tlast && state == S_DROP);             // dropped tail
+`ifndef FV_RX_WELLFORMED
+    cover (trunc_err && state == S_FLUSH);                             // short, via flush
+    cover (trunc_err && state == S_PAY);                               // short in last beat
+    cover (pl_abort && !dma_busy);                                     // abort released
+`endif
   end
