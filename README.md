@@ -87,7 +87,7 @@ the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5),
 the live-status CSRs, and truncated-frame aborts.
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
-golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
+golden model, and `make coverage` emits `coverage.info` (lcov) — **86.3 % line
 coverage** via a Verilator `--coverage` C++ harness.
 
 `make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's

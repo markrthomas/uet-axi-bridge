@@ -110,8 +110,9 @@ Done since, per `../DV_STANDARDS.md`:
 7. **Coverage** — `make coverage` (`dv/verilator/sim_main.cpp`, Verilator
    `--coverage`): a hand-rolled C++ harness replays the directed + out-of-order
    + a short random scenario and emits `coverage.info` (lcov) at the repo root.
-   Current line coverage **98.3 %** (532/541), well above the 80 % floor; the
-   residual is unreachable `default:` safety states.
+   Current line coverage **86.3 %** (480/556), above the 80 % floor (it was
+   98.3 % before the live-status CSRs and the truncated-frame abort path, which
+   the C++ harness does not drive; the cocotb and UVM benches cover those).
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
    k-induction (unbounded proof) and cover for four blocks.
