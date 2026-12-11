@@ -18,7 +18,7 @@ dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
 dv/formal/  yosys-smtbmc proofs (fv_*.sv harnesses, <module>_props.svh)
 dv/waves/   WAVES=1 dump module, per-test GTKWave sessions, wave_check.py
 dv/verilator/ Verilator coverage harness (sim_main.cpp); `trace` = FST build
-dv/uvm/     (reserved) UVM bench
+dv/uvm/     verilator/ UVM env (Verilator --timing + uvm-core); vcs/ one-file UVM env for VCS
 docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 ```
 
@@ -35,7 +35,10 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
 | `make wave-check-all` | dump + check all 15 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
 | `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
-| `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` |
+| `make uvm` | UVM env on Verilator ≥ 5.030 + Accellera uvm-core (`dv/uvm/verilator`, smoke/err/rand × `SEEDS`) |
+| `make uvm-vcs` | single-file UVM env `dv/uvm/vcs/uet_uvm_tb.sv` on Synopsys VCS (`COV=1` for `-cm` + urg); `n/a` without `vcs` |
+| `make uvm-vcs-vlt` | that same file on Verilator + uvm-core (portability check) |
+| `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` + `uvm` + `uvm-vcs` + `uvm-vcs-vlt` |
 | `make clean` | remove build artifacts |
 
 ## Status (v1 datapath complete)
@@ -93,4 +96,11 @@ Next (see `docs/PLAN.md`): open points only (spec alignment items).
   generated: edit the signal / activity table in `dv/waves/wave_check.py`, run
   `python3 dv/waves/wave_check.py gen`, commit the `.gtkw` files with it.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
-  them in `dv/cocotb/bfm.py` — change both together.
+  them in `dv/cocotb/bfm.py`, and both UVM envs build headers in
+  `uet_pkt_item::build` — change all of them together.
+- UVM: Verilator 5.050 from source (apt 5.020 can't compile uvm-core); keep
+  `VERILATOR_ROOT` unset. uvm-core is cloned at a pinned commit (or
+  `UVM_HOME=`). In the UVM drivers, drive with plain NBAs after a clocking
+  event and sample through clocking blocks: a clocking-block drive issued later
+  in the same time step (after `get_next_item`) lands an edge late on Verilator.
+  Builds take ~3 min and ~1.5 GB each; run them one at a time.

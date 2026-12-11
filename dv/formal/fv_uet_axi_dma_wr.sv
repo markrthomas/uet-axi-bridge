@@ -100,9 +100,11 @@ module fv_uet_axi_dma_wr (
 `endif
 `ifndef FV_DMA_DATA
     // protocol job: payload values never steer control, so pin them to zero
-    // and keep the 512-bit lane shifter out of the solver's way. The data job
-    // (-D FV_DMA_DATA) frees them and checks placement instead.
-    assume (s_pl_tdata == '0);
+    // while TVALID is high and keep the 512-bit lane shifter out of the
+    // solver's way. The data job (-D FV_DMA_DATA) frees them and checks
+    // placement instead. With TVALID low TDATA is free in both jobs: the parser
+    // does not hold it there (S_ABORT, header beats), so W must not follow it.
+    if (s_pl_tvalid) assume (s_pl_tdata == '0);
 `endif
     if (f_past_valid && rst_n && p_rst_n) begin
       if (p_pl_stall) assume (s_pl_tvalid && s_pl_tdata == p_tdata);

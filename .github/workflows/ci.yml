@@ -70,3 +70,42 @@ jobs:
         with:
           name: formal-traces
           path: dv/formal/build/*.vcd
+
+  uvm:
+    name: uvm (Verilator 5.050 + uvm-core)
+    runs-on: ubuntu-latest
+    needs: regress
+    env:
+      VERILATOR_REF: v5.050
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Verilator build
+        id: vcache
+        uses: actions/cache@v4
+        with:
+          path: ~/verilator
+          key: verilator-${{ env.VERILATOR_REF }}-${{ runner.os }}-ubuntu-latest
+      - name: Build Verilator from source (apt 5.020 cannot compile uvm-core)
+        if: steps.vcache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make g++ ccache autoconf flex bison libfl-dev help2man perl \
+            python3 zlib1g-dev
+          git clone --depth 1 -b "$VERILATOR_REF" https://github.com/verilator/verilator /tmp/vsrc
+          cd /tmp/vsrc && autoconf && ./configure --prefix="$HOME/verilator" && make -j"$(nproc)" && make install
+      - name: Tool versions
+        run: |
+          echo "$HOME/verilator/bin" >> "$GITHUB_PATH"
+          "$HOME/verilator/bin/verilator" --version
+      - name: make uvm (UVM env on Verilator)
+        run: make uvm
+      - name: make uvm-vcs-vlt (single-file VCS env, portability run on Verilator)
+        run: make uvm-vcs-vlt
+      - name: Upload UVM logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uvm-logs
+          path: |
+            dv/uvm/verilator/logs/
+            dv/uvm/vcs/logs/

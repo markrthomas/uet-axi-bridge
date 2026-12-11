@@ -217,6 +217,23 @@ Done since, per `../DV_STANDARDS.md`:
     `test_rx_truncated_frame`: three cut points, with and without AXI
     back-pressure; it hung the bridge before.
 
+12. **UVM** (`dv/uvm/`, `make uvm`, `make uvm-vcs`, `make uvm-vcs-vlt`) — two
+    benches with the same reference model: one on Verilator `--timing` +
+    uvm-core (split files), one single-file env for VCS (constrained-random
+    items, covergroups, interface SVA, UVM register model with hw-reset and
+    bit-bash). Random mixes of good and reject / abort packets (bad R_Key,
+    out of bounds, wrapping offset, IPv4 length mismatch, truncated then
+    retransmitted, long frame, runt, not UET, duplicate PSN), out-of-order PSN
+    groups and random back-pressure on every channel; checks every written
+    byte, completeness, the ACK sequence against the PSN-window model, AXI
+    rules and the final CSRs. Mutation-checked (DMA carry shift, no gap
+    release, R_Key check removed, ACK PSN off by one, zero-fill WDATA). The
+    VCS env runs on Verilator in CI; it has not been run on VCS itself here.
+    The interface SVA found that zero-fill beats took WDATA from the unheld
+    payload bus (W changed under WVALID with WREADY low); fixed (WDATA = 0 on
+    zero-fill beats), and the DMA formal job now leaves TDATA free while TVALID
+    is low so the W-stability proof covers it (it fails on the old RTL).
+
 Known edge: the DMA's 32-bit
 `total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are
 bounded by `MR_LEN`; the proof assumes ≤ 9000 B).
