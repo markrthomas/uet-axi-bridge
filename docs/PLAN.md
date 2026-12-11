@@ -95,7 +95,9 @@ OSS gate = cocotb on Icarus (cocotb 1.9.2), hand-rolled BFMs. Phases:
    AW/W-ready + RX backpressure. ✅
 
 Implemented across `dv/cocotb/test_uet_bridge.py` (phases 1–2, 5) and
-`dv/cocotb/test_uet_ack.py` (phases 3–4): 11 tests, all green via `make regress`.
+`dv/cocotb/test_uet_ack.py` (phases 3–4): 13 tests, all green via `make regress`
+(`test_rx_bounds_wrap` and `test_rx_iplen_mismatch` added with the RX-parser
+formal work, see below).
 
 Done since, per `../DV_STANDARDS.md`:
 
@@ -111,7 +113,7 @@ Done since, per `../DV_STANDARDS.md`:
    residual is unreachable `default:` safety states.
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
-   k-induction (unbounded proof) and cover for three blocks.
+   k-induction (unbounded proof) and cover for four blocks.
    - `uet_csr` (`fv_uet_csr.sv`): a legal AXI4-Lite manager is assumed; proved
      — reset values, B/R held and stable until accepted, OKAY responses,
      `AWREADY == WREADY`, exactly one B per write / one R per read with at most
@@ -151,8 +153,32 @@ Done since, per `../DV_STANDARDS.md`:
      "no AR while R pending" guard, a popcount advance, a missing window check,
      a 4 KB off-by-one, an early WLAST, committing without waiting for B, an
      unstrobed first byte and a carry shift off by one byte are each caught).
-   - Runtime ≈ 7 min for all four jobs. The DMA jobs need smtbmc `--noincr`:
-     z3 4.8.12 in incremental mode is far slower on them.
+   - `uet_rx_parser` — properties in `dv/formal/uet_rx_parser_props.svh`,
+     environment in `fv_uet_rx_parser.sv` (RX AXI4-Stream source with free
+     header bytes and sizes, free payload back-pressure, MR CSRs stable while
+     the parser is busy). Proved: status pulses and descriptor only on a
+     beat-1 handshake and mutually exclusive; `rx_pkt_inc == m_desc_valid ==`
+     format (incl. IPv4 total length == 60 + ses.length) & R_Key match &
+     `offset + length <= MR_LEN` in 65 bits; descriptor = `{MR_BASE + offset,
+     length, PSN, MSG_ID}` decoded byte-wise; payload stream stable until
+     accepted, only for an accepted packet, exactly ⌈length/64⌉ beats, TLAST
+     on the last, TKEEP exact. For whole frames (the MAC delivers 14 + IPv4
+     length bytes): the payload is fully out before the next packet, and
+     every kept output byte (lane arbitrary) is packet byte 74 + 64j + k.
+     Mutation-checked: realign off by a byte, TLAST off by one, `rkey_err`
+     without the format gate, beat-1 payload dropped, empty TKEEP on an exact
+     64 B tail, a 64-bit bounds sum, no IPv4 length check.
+   - The parser proof found two RTL bugs (fixed, each with a cocotb test that
+     failed before the fix): **bounds wrap** — `offset + length` was summed in
+     64 bits, so `offset = 2^64 - 0x100` passed and the DMA wrote below
+     `MR_BASE` (`test_rx_bounds_wrap`); **length deadlock** — a packet whose
+     `ses.length` exceeds its real payload was accepted at beat 1, the parser
+     ran out of input, and the DMA waited forever for the rest, blocking all
+     later packets until soft reset. Packets whose IPv4 total length disagrees
+     with `60 + ses.length` are now dropped as malformed
+     (`test_rx_iplen_mismatch`).
+   - Runtime ≈ 8 min for all five jobs. The DMA and parser jobs need smtbmc
+     `--noincr`: z3 4.8.12 in incremental mode is far slower on them.
 
 9. **Waves** — `WAVES=1` on the cocotb bench dumps a per-test VCD of the whole
    design (`dv/waves/wave_dump.sv`, own `wave_build/`); `dv/waves/` holds a
@@ -163,12 +189,22 @@ Done since, per `../DV_STANDARDS.md`:
    per test), and, with `gtkwave` + `xvfb-run`, that GTKWave resolves every
    trace headless.
 
-Still to do: formal on the RX parser (header validation, realignment); a CSR
-exposing the live `base_psn` / commit count. Known edge: the DMA's 32-bit
+Still to do: a CSR exposing the live `base_psn` / commit count; an abort path
+for truncated frames (open points). Known edge: the DMA's 32-bit
 `total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are
 bounded by `MR_LEN`; the proof assumes ≤ 9000 B).
 
 ## 5. Open points
+
+- **Truncated frames still hang the DMA.** The parser sends the write
+  descriptor at beat 1, before the frame's end is seen. With the IPv4-length
+  check a *crafted* length mismatch is rejected, but a frame the MAC cuts
+  short of its own IPv4 length (link error, MAC truncation) still leaves the
+  DMA owed payload: it never commits, stays busy, and the parser admits no
+  further packet until soft reset. `make -C dv/formal finding-uet_rx_parser_trunc`
+  reproduces it (passes while the counterexample exists). A fix needs an
+  abort path: the parser flags early TLAST, the DMA stops writing and drops
+  the commit (memory already written stays written) — or store-and-forward.
 
 - **UET header layout** is a documented v1 subset modeled on the public UET
   structure (PDS precedes SES; per-packet PSN; SES carries opcode / msg-id /

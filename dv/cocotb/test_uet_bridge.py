@@ -162,6 +162,50 @@ async def test_rx_bounds_error(dut):
 
 
 @cocotb.test()
+async def test_rx_bounds_wrap(dut):
+    """offset + length that wraps 2^64 is out of bounds, not a small end.
+
+    offset = 2^64 - 0x100, length 0x200: a 64-bit sum wraps to 0x100 <= MR_LEN
+    and would write 0x200 bytes at MR_BASE - 0x100, outside the region."""
+    axil, rx, mem = await setup(dut)
+    await configure_mr(axil, length=0x1000)
+    await rx.send(build_uet_write(psn=1, rkey=RKEY, offset=(1 << 64) - 0x100,
+                                  payload=ramp(0x200, 4)))
+    await ClockCycles(dut.clk, 40)
+    assert not mem.bursts, f"wrapping offset reached memory: {mem.bursts[:4]}"
+    assert await axil.read(CSR_RX_PKT_CNT) == 0, "wrapping-offset packet counted"
+    sts = await axil.read(CSR_STATUS)
+    assert sts & STS_BOUNDS_ERR, f"BOUNDS_ERR not set (STATUS=0x{sts:08X})"
+    assert not (sts & STS_RKEY_ERR), "spurious RKEY_ERR"
+    dut._log.info("RX bounds-wrap test OK")
+
+
+@cocotb.test()
+async def test_rx_iplen_mismatch(dut):
+    """A packet whose IPv4 total length disagrees with 60 + ses.length is
+    dropped (no write, no count, no error flag), and the bridge still accepts
+    the next good packet.
+
+    Here ses.length claims 0x81 bytes but the frame (and its IPv4 length) carry
+    only 54: accepted, the DMA would wait forever for the missing payload."""
+    axil, rx, mem = await setup(dut)
+    await configure_mr(axil)
+    await rx.send(build_uet_write(psn=1, rkey=RKEY, offset=0, length=0x81,
+                                  payload=ramp(54, 2), ip_len=60 + 54))
+    await ClockCycles(dut.clk, 40)
+    assert not mem.bursts, f"length-mismatch packet reached memory: {mem.bursts[:4]}"
+    assert await axil.read(CSR_RX_PKT_CNT) == 0, "length-mismatch packet counted"
+    assert await axil.read(CSR_STATUS) & (STS_RKEY_ERR | STS_BOUNDS_ERR) == 0, \
+        "length mismatch is a format drop, not an R_Key / bounds error"
+
+    p = ramp(100, 8)
+    await rx.send(build_uet_write(psn=2, rkey=RKEY, offset=0x40, payload=p))
+    await wait_mem(dut, mem, MR_BASE + 0x40, p)
+    assert await axil.read(CSR_RX_PKT_CNT) == 1, "bridge stuck after the bad packet"
+    dut._log.info("RX IPv4-length mismatch test OK")
+
+
+@cocotb.test()
 async def test_soft_reset(dut):
     """SOFT_RESET clears the packet counter and sticky errors."""
     axil, rx, mem = await setup(dut)

@@ -39,9 +39,9 @@ make sim        # cocotb directed bench on Icarus
 make regress    # lint + sim (the fast gate)
 make stress     # randomized cocotb bench vs. a Python golden model
 make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
-make formal     # BMC + k-induction + cover: CSR, PSN scoreboard, DMA (~7 min)
+make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser (~8 min)
 make waves      # dump test_ooo_delivery + open dv/waves/ooo_delivery.gtkw
-make wave-<t>   # same for any directed test; wave-check-all checks all 11
+make wave-<t>   # same for any directed test; wave-check-all checks all 13
 make trace      # Verilator harness FST trace (dv/verilator/trace.fst)
 make ci         # regress + coverage + formal + wave-check-all
 ```
@@ -65,8 +65,9 @@ load check uses `gtkwave` + `xvfb` when present. BFMs are hand-rolled (no
 **v1 datapath complete (green):** CSR (AXI4-Lite), RX parser (parse + R_Key /
 bounds validation + payload realignment + streaming), AXI4-MM DMA write engine
 (lane placement for unaligned offsets, 4 KB-boundary burst splitting, `wstrb`),
-256-bit PSN scoreboard, and TX ACK framer. `make regress` runs 11 cocotb tests:
-CSR smoke, RX validation, soft reset, in-order placement (1 B–1000 B), unaligned
+256-bit PSN scoreboard, and TX ACK framer. `make regress` runs 13 cocotb tests:
+CSR smoke, RX validation (incl. a wrapping offset and an IPv4/SES length
+mismatch), soft reset, in-order placement (1 B–1000 B), unaligned
 offsets, 4 KB split, AXI/RX backpressure, in-order ACK with address swap, and
 the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5).
 
@@ -80,7 +81,19 @@ invariants (exact SACK, never ACKs past an uncommitted PSN, progress,
 out-of-window no-op) for an arbitrary PSN; and the DMA write engine's AXI4
 write-master rules (stability, 4 KB split, WLAST/beat counts, one burst in
 flight, contiguous bursts, one commit per packet after the last B) plus exact
-WSTRB and payload-byte placement with free data. Every cover is reachable.
+WSTRB and payload-byte placement with free data; and the RX parser's
+framing and validation (status only on beat 1, mutually exclusive; accept ==
+format incl. IPv4 length & R_Key & 65-bit bounds; descriptor decode; payload
+beat count / TLAST / TKEEP and bytes for whole frames).
+Every cover is reachable.
 
-**Next:** formal on the RX parser; a CSR exposing the live `base_psn`. See
-`docs/PLAN.md`.
+The RX-parser proof found two RTL bugs, both fixed: a bounds check that wrapped
+at 2^64 (a crafted `ses.offset` could make the DMA write outside the memory
+region) and a deadlock on packets whose `ses.length` exceeds their real
+payload (now rejected when the IPv4 total length disagrees). **Known
+limitation:** a frame the MAC itself truncates below its IPv4 length can still
+leave the DMA waiting; `make -C dv/formal finding-uet_rx_parser_trunc`
+reproduces it (see `docs/PLAN.md`, open points).
+
+**Next:** a CSR exposing the live `base_psn` / commit count; an abort path for
+truncated frames. See `docs/PLAN.md`.

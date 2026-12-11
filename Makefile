@@ -3,9 +3,9 @@
 #
 # lint + sim (cocotb directed bench on Icarus), stress (randomized cocotb bench
 # vs. a Python golden model), coverage (Verilator C++ harness -> lcov) and
-# formal (yosys-smtbmc BMC + k-induction + cover on uet_csr, uet_pds_tracker
-# and uet_axi_dma_wr, dv/formal/) are all real. coverage / formal print "n/a" and
-# exit 0 only when their tools are missing — a stub is not a pass.
+# formal (yosys-smtbmc BMC + k-induction + cover on uet_csr, uet_pds_tracker,
+# uet_axi_dma_wr and uet_rx_parser, dv/formal/) are all real. coverage / formal
+# print "n/a" and exit 0 only when their tools are missing — a stub is not a pass.
 # Waves: WAVES=1 on the cocotb bench, per-test GTKWave sessions in dv/waves/
 # (wave-<test>, waves, wave-check-all); Verilator FST trace via `trace`.
 # =============================================================================
@@ -30,7 +30,7 @@ help:
 	@echo "  sim        cocotb directed bench on Icarus (CSR + RX parser)"
 	@echo "  regress    lint + sim  — the fast CI gate"
 	@echo "  coverage   Verilator --coverage C++ harness -> coverage.info (lcov)"
-	@echo "  formal     BMC + k-induction + cover: CSR, PSN scoreboard, DMA write engine"
+	@echo "  formal     BMC + k-induction + cover: CSR, PSN scoreboard, DMA, RX parser"
 	@echo "  stress     randomized cocotb bench vs. a Python golden model"
 	@echo "  ci         regress + coverage + formal + wave-check-all"
 	@echo "  waves      = wave-ooo_delivery"

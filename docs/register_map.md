@@ -46,7 +46,7 @@ read-only and ignores writes.
 |--------|--------------|--------|-------------|
 | `[0]`  | `ACTIVE`     | RO     | `1` while the bridge is enabled and has at least one transaction in flight. |
 | `[1]`  | `RKEY_ERR`   | RW1C   | Sticky: set when a packet's `ses.rkey` did not match `MR_RKEY`. |
-| `[2]`  | `BOUNDS_ERR` | RW1C   | Sticky: set when `ses.offset + payload_len > MR_LEN`. |
+| `[2]`  | `BOUNDS_ERR` | RW1C   | Sticky: set when `ses.offset + ses.length > MR_LEN` (full-width sum: an offset that wraps 2^64 is out of bounds). |
 | `[31:3]` | reserved   | —      | Reads `0`. |
 
 ### `MR_BASE_LO` / `MR_BASE_HI` (`0x08` / `0x0C`, RW)
@@ -57,7 +57,8 @@ Target write address is `{MR_BASE_HI, MR_BASE_LO} + ses.offset`.
 ### `MR_LEN` (`0x10`, RW)
 
 Memory-region length in bytes. A packet is dropped (and `BOUNDS_ERR` set) when
-`ses.offset + payload_len > MR_LEN`.
+`ses.offset + ses.length > MR_LEN`. The sum is taken in 65 bits, so an offset
+near 2^64 cannot wrap to a small end address and pass.
 
 ### `MR_RKEY` (`0x14`, RW)
 
@@ -109,7 +110,7 @@ with Ethernet/IP/UDP framing.
 | 12 | 2 | `eth.ethertype` | `0x0800` = IPv4 |
 | 14 | 1 | `ipv4.ver_ihl` | `0x45` expected |
 | 15 | 1 | `ipv4.dscp_ecn` | |
-| 16 | 2 | `ipv4.total_len` | |
+| 16 | 2 | `ipv4.total_len` | must equal `60 + ses.length` (`IP_TOTLEN_OVERHEAD`), else the packet is dropped as malformed |
 | 18 | 2 | `ipv4.id` | |
 | 20 | 2 | `ipv4.flags_frag` | |
 | 22 | 1 | `ipv4.ttl` | |
@@ -152,7 +153,13 @@ with Ethernet/IP/UDP framing.
 - Static entropy / no congestion-control spraying.
 - SES header is a compact 24 B subset; the spec's full 44 B standard header,
   the 64-bit `header_data` completion field and extension headers are reserved.
-- Header checksums (IPv4, UDP) are not validated.
+- Header checksums (IPv4, UDP) are not validated; `udp.length` is not checked.
+- Validation order at beat 1: format (EtherType, `ipv4.total_len`, IP proto,
+  UDP port, PDS type, SES opcode; a mismatch is a silent drop) → `R_Key`
+  (`RKEY_ERR`) → bounds (`BOUNDS_ERR`). The write descriptor goes to the DMA
+  at beat 1, before the frame's end is seen, so a frame the MAC cuts short of
+  its own IPv4 length leaves the DMA waiting for payload (see `docs/PLAN.md`,
+  open points).
 
 See `rtl/uet_pkg.sv` for the bit-accurate SystemVerilog structs and the
 authoritative constant values.
