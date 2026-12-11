@@ -44,6 +44,7 @@ module uet_csr
     input  logic         sts_rx_pkt_inc,   // pulse: accepted packet
     input  logic         sts_rkey_err,     // pulse: rkey mismatch drop
     input  logic         sts_bounds_err,   // pulse: bounds violation drop
+    input  logic         sts_trunc_err,    // pulse: accepted frame ended short
     input  logic         sts_commit_inc,   // pulse: packet fully written (commit)
     input  logic [15:0]  sts_exp_psn       // live next-expected PSN (scoreboard)
 );
@@ -53,7 +54,7 @@ module uet_csr
   logic [31:0] mr_base_lo, mr_base_hi;
   logic [31:0] mr_len, mr_rkey, base_psn;
   logic [31:0] rx_pkt_cnt, commit_cnt;
-  logic        err_rkey, err_bounds;
+  logic        err_rkey, err_bounds, err_trunc;
 
   assign cfg_enable   = ctrl_enable;
   assign cfg_mr_base  = {mr_base_hi, mr_base_lo};
@@ -125,6 +126,7 @@ module uet_csr
       commit_cnt   <= 32'd0;
       err_rkey     <= 1'b0;
       err_bounds   <= 1'b0;
+      err_trunc    <= 1'b0;
       soft_reset_q <= 1'b0;
     end else begin
       soft_reset_q <= 1'b0;
@@ -143,6 +145,7 @@ module uet_csr
             if (s_axil_wstrb[0]) begin
               if (s_axil_wdata[1]) err_rkey   <= 1'b0;
               if (s_axil_wdata[2]) err_bounds <= 1'b0;
+              if (s_axil_wdata[3]) err_trunc  <= 1'b0;
             end
           end
           CSR_MR_BASE_LO: mr_base_lo <= wr_bytes(mr_base_lo, s_axil_wdata, s_axil_wstrb);
@@ -160,11 +163,13 @@ module uet_csr
         commit_cnt <= 32'd0;
         err_rkey   <= 1'b0;
         err_bounds <= 1'b0;
+        err_trunc  <= 1'b0;
       end else begin
         if (sts_rx_pkt_inc) rx_pkt_cnt <= rx_pkt_cnt + 32'd1;
         if (sts_commit_inc) commit_cnt <= commit_cnt + 32'd1;
         if (sts_rkey_err)   err_rkey   <= 1'b1;
         if (sts_bounds_err) err_bounds <= 1'b1;
+        if (sts_trunc_err)  err_trunc  <= 1'b1;
       end
     end
   end
@@ -172,7 +177,7 @@ module uet_csr
   // ---- read channel ---------------------------------------------------------
   logic [11:0] araddr_q;
   logic [31:0] status_word;
-  assign status_word = {29'd0, err_bounds, err_rkey, (ctrl_enable & sts_busy)};
+  assign status_word = {28'd0, err_trunc, err_bounds, err_rkey, (ctrl_enable & sts_busy)};
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin

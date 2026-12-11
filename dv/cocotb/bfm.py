@@ -29,6 +29,7 @@ UET_ID_VALUE   = 0x55455401
 STS_ACTIVE     = 1 << 0
 STS_RKEY_ERR   = 1 << 1
 STS_BOUNDS_ERR = 1 << 2
+STS_TRUNC_ERR  = 1 << 3
 
 # CTRL bits
 CTRL_ENABLE     = 1 << 0

@@ -8,6 +8,7 @@
 //     packet only when the DMA is free); length <= `FV_DMA_MAXLEN; the address
 //     leaves headroom so addr + len cannot wrap 2^64;
 //   * payload AXI4-Stream source: TVALID/TDATA held until accepted;
+//   * parser abort: only while busy, with no payload offered, held until idle;
 //   * AXI4 slave: B only for a burst whose WLAST has gone, held until BREADY;
 //     AWREADY / WREADY completely free (arbitrary back-pressure);
 //   * no valids during reset.
@@ -29,6 +30,7 @@ module fv_uet_axi_dma_wr (
     input wire [63:0]   s_pl_tkeep,
     input wire          s_pl_tvalid,
     input wire          s_pl_tlast,
+    input wire          pl_abort,
     input wire          m_axi_awready,
     input wire          m_axi_wready,
     input wire [1:0]    m_axi_bresp,
@@ -52,7 +54,7 @@ module fv_uet_axi_dma_wr (
       .clk(clk), .rst_n(rst_n),
       .s_desc(desc), .s_desc_valid(s_desc_valid), .busy(busy),
       .s_pl_tdata(s_pl_tdata), .s_pl_tkeep(s_pl_tkeep), .s_pl_tvalid(s_pl_tvalid),
-      .s_pl_tready(s_pl_tready), .s_pl_tlast(s_pl_tlast),
+      .s_pl_tready(s_pl_tready), .s_pl_tlast(s_pl_tlast), .pl_abort(pl_abort),
       .m_axi_awaddr(m_axi_awaddr), .m_axi_awlen(m_axi_awlen),
       .m_axi_awsize(m_axi_awsize), .m_axi_awburst(m_axi_awburst),
       .m_axi_awvalid(m_axi_awvalid), .m_axi_awready(m_axi_awready),
@@ -66,7 +68,7 @@ module fv_uet_axi_dma_wr (
   always @(*) if (!f_past_valid) assume (!rst_n);
 
   // ---- previous-cycle snapshot (explicit; see fv_uet_csr.sv) ----------------
-  reg         p_rst_n, p_pl_stall, p_b_stall;
+  reg         p_rst_n, p_pl_stall, p_b_stall, p_abort;
   reg [511:0] p_tdata;
   reg [1:0]   p_bresp;
   reg         e_b_owed;                       // a WLAST went, its B not yet
@@ -76,6 +78,7 @@ module fv_uet_axi_dma_wr (
     p_b_stall  <= m_axi_bvalid && !m_axi_bready;
     p_tdata    <= s_pl_tdata;
     p_bresp    <= m_axi_bresp;
+    p_abort    <= pl_abort;
     if (!rst_n)                                     e_b_owed <= 1'b0;
     else if (m_axi_wvalid && m_axi_wready && m_axi_wlast) e_b_owed <= 1'b1;
     else if (m_axi_bvalid && m_axi_bready)          e_b_owed <= 1'b0;
@@ -89,6 +92,12 @@ module fv_uet_axi_dma_wr (
       assume (d_addr[63:62] == 2'b00);
     end
     if (m_axi_bvalid) assume (e_b_owed);
+    // parser abort: only while a packet is in progress, no payload with it
+    // (the parser offers none in S_ABORT), held until the engine is idle
+    if (pl_abort) assume (busy && !s_pl_tvalid);
+`ifdef FV_DMA_DATA
+    assume (!pl_abort);               // placement is checked for whole packets
+`endif
 `ifndef FV_DMA_DATA
     // protocol job: payload values never steer control, so pin them to zero
     // and keep the 512-bit lane shifter out of the solver's way. The data job
@@ -98,6 +107,7 @@ module fv_uet_axi_dma_wr (
     if (f_past_valid && rst_n && p_rst_n) begin
       if (p_pl_stall) assume (s_pl_tvalid && s_pl_tdata == p_tdata);
       if (p_b_stall)  assume (m_axi_bvalid && m_axi_bresp == p_bresp);
+      if (p_abort && busy) assume (pl_abort);
     end
   end
 

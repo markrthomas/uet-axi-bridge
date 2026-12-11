@@ -49,7 +49,8 @@ read-only and ignores writes.
 | `[0]`  | `ACTIVE`     | RO     | `1` while the bridge is enabled and has at least one transaction in flight. |
 | `[1]`  | `RKEY_ERR`   | RW1C   | Sticky: set when a packet's `ses.rkey` did not match `MR_RKEY`. |
 | `[2]`  | `BOUNDS_ERR` | RW1C   | Sticky: set when `ses.offset + ses.length > MR_LEN` (full-width sum: an offset that wraps 2^64 is out of bounds). |
-| `[31:3]` | reserved   | —      | Reads `0`. |
+| `[3]`  | `TRUNC_ERR`  | RW1C   | Sticky: set when an accepted frame ended (TLAST, TKEEP) before `74 + ses.length` bytes. The packet was aborted: whatever payload it carried may have been written inside its own target range, but it was not committed or ACKed, so the sender retransmits. |
+| `[31:4]` | reserved   | —      | Reads `0`. |
 
 ### `MR_BASE_LO` / `MR_BASE_HI` (`0x08` / `0x0C`, RW)
 
@@ -174,9 +175,11 @@ with Ethernet/IP/UDP framing.
 - Validation order at beat 1: format (EtherType, `ipv4.total_len`, IP proto,
   UDP port, PDS type, SES opcode; a mismatch is a silent drop) → `R_Key`
   (`RKEY_ERR`) → bounds (`BOUNDS_ERR`). The write descriptor goes to the DMA
-  at beat 1, before the frame's end is seen, so a frame the MAC cuts short of
-  its own IPv4 length leaves the DMA waiting for payload (see `docs/PLAN.md`,
-  open points).
+  at beat 1, before the frame's end is seen. If the frame then ends short of
+  `74 + ses.length` bytes (the MAC cut it), the parser aborts the packet: the
+  DMA completes any burst in flight with zero-strobe beats, issues no more,
+  and skips the commit (no ACK); `TRUNC_ERR` is set. `RX_PKT_CNT` still counts
+  the packet (it was accepted at beat 1); `COMMIT_CNT` does not.
 
 See `rtl/uet_pkg.sv` for the bit-accurate SystemVerilog structs and the
 authoritative constant values.

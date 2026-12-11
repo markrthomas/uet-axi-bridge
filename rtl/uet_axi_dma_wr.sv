@@ -33,6 +33,9 @@ module uet_axi_dma_wr
     input  logic              s_pl_tvalid,
     output logic              s_pl_tready,
     input  logic              s_pl_tlast,
+    // level from the parser once a frame turned out shorter than its header
+    // said; held until this engine is idle. No payload follows it.
+    input  logic              pl_abort,
 
     // ---- AXI4-MM write master ----------------------------------------------
     output logic [ADDR_W-1:0] m_axi_awaddr,
@@ -72,6 +75,16 @@ module uet_axi_dma_wr
   logic [7:0]        burst_rem;             // beats left in current burst
 
   logic [DATA_W-1:0] plp;                   // previous payload beat (pl[g-1])
+
+  // ---- abort (truncated frame) ------------------------------------------------
+  // Payload beats that will never come are sent as zero-strobe W beats, so the
+  // burst in progress completes legally (a beat already presented keeps its
+  // strobes: zero-fill applies only to beats waiting for payload, which are not
+  // presented). After the next B no further burst is issued and the commit is
+  // skipped: no ACK, so the sender retransmits. Bytes already written stay.
+  logic abort_q, ab, zfill;
+  assign ab    = abort_q | pl_abort;
+  assign zfill = (state == S_W) & ab & (g < pl_beats);
 
   assign busy        = (state != S_IDLE);
   assign m_axi_awsize  = AXSIZE_64B;
@@ -121,14 +134,14 @@ module uet_axi_dma_wr
     m_axi_awvalid = (state == S_AW);
 
     m_axi_wdata   = beat_data;
-    m_axi_wstrb   = lanemask(lo_i, hi_i);
+    m_axi_wstrb   = zfill ? '0 : lanemask(lo_i, hi_i);
     m_axi_wlast   = (burst_rem == 8'd1);
-    m_axi_wvalid  = (state == S_W) & ((g < pl_beats) ? s_pl_tvalid : 1'b1);
-    s_pl_tready   = (state == S_W) & (g < pl_beats) & m_axi_wready;
+    m_axi_wvalid  = (state == S_W) & ((g < pl_beats) ? (s_pl_tvalid | ab) : 1'b1);
+    s_pl_tready   = (state == S_W) & (g < pl_beats) & m_axi_wready & ~ab;
 
     m_axi_bready  = (state == S_B);
 
-    commit_valid  = (state == S_DONE);
+    commit_valid  = (state == S_DONE) & ~ab;
     commit_psn    = psn_q;
   end
 
@@ -148,7 +161,9 @@ module uet_axi_dma_wr
       g           <= '0;
       burst_rem   <= '0;
       plp         <= '0;
+      abort_q     <= 1'b0;
     end else begin
+      if (state != S_IDLE && pl_abort) abort_q <= 1'b1;
       unique case (state)
         S_IDLE: begin
           if (s_desc_valid) begin
@@ -161,6 +176,7 @@ module uet_axi_dma_wr
             pl_beats    <= (s_desc.length + 32'd63) >> 6;
             g           <= '0;
             plp         <= '0;
+            abort_q     <= 1'b0;
             state       <= (s_desc.length == 32'd0) ? S_DONE : S_AW;
           end
         end
@@ -174,7 +190,7 @@ module uet_axi_dma_wr
 
         S_W: begin
           if (w_fire) begin
-            if (g < pl_beats)
+            if (g < pl_beats && !ab)
               plp <= s_pl_tdata;
             g         <= g + 32'd1;
             burst_rem <= burst_rem - 8'd1;
@@ -185,7 +201,7 @@ module uet_axi_dma_wr
 
         S_B: begin
           if (m_axi_bvalid)
-            state <= (g >= total_beats) ? S_DONE : S_AW;
+            state <= (ab || g >= total_beats) ? S_DONE : S_AW;
         end
 
         S_DONE: state <= S_IDLE;

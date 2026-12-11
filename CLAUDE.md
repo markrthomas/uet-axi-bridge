@@ -31,23 +31,24 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
-| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (`dv/formal/`) |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (whole frames + any frame) (`dv/formal/`) |
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
-| `make wave-check-all` | dump + check all 14 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
+| `make wave-check-all` | dump + check all 15 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
 | `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
 | `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` |
 | `make clean` | remove build artifacts |
 
 ## Status (v1 datapath complete)
 
-Done and green (`make regress`, 14 cocotb tests): `uet_pkg`, `uet_csr`
+Done and green (`make regress`, 15 cocotb tests): `uet_pkg`, `uet_csr`
 (AXI4-Lite), `uet_rx_parser` (parse + validation + realign + payload stream),
 `uet_axi_dma_wr` (AXI4-MM write: lane placement, 4 KB split, `wstrb`,
 single-outstanding), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
 (ACK frames), and the top wiring all six. Verified: CSR, RX validation, in-order
 placement (1 B–1000 B), unaligned offsets, 4 KB split, backpressure, in-order
 ACK + address swap, out-of-order delivery (PSN 3→1→4→2), wrapping-offset bounds
-error, IPv4/SES length mismatch, live-status CSRs (`EXP_PSN`, `COMMIT_CNT`).
+error, IPv4/SES length mismatch, live-status CSRs (`EXP_PSN`, `COMMIT_CNT`), truncated-frame abort (3 cut points,
+± AXI back-pressure).
 
 Also green: `make stress` (seeded random cocotb bench vs. a Python golden
 memory + PSN-scoreboard model) and `make coverage` (Verilator `--coverage` C++
@@ -61,11 +62,12 @@ byte placement with free payload), and the RX parser (framing, accept/status
 incl. 65-bit bounds + IPv4 length check, descriptor decode, payload beats /
 TKEEP / bytes for whole frames), all covers reached.
 
-Known limitation: a frame the MAC truncates below its IPv4 length still leaves
-the DMA waiting (`make -C dv/formal finding-uet_rx_parser_trunc` reproduces it;
-not in the gate).
+Truncated frames: the parser counts real frame bytes and, for an accepted frame
+that ends short, holds `pl_abort` until the DMA is idle; the DMA zero-fills the
+burst in flight, issues no more and skips the commit (no ACK); `STATUS[3]
+TRUNC_ERR`. Proved for any frame (`uet_rx_parser_any` + DMA abort props).
 
-Next (see `docs/PLAN.md`): an abort path for truncated frames.
+Next (see `docs/PLAN.md`): open points only (spec alignment items).
 
 ## Conventions
 
