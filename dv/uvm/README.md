@@ -65,7 +65,9 @@ make -C dv/uvm/vcs vlt-check TESTS=uet_rand_test SEEDS=7
 Logs: `dv/uvm/<env>/logs/<test>_<seed>.log`; a run passes when it prints
 `UVM PASS: <test>` and reports 0 `UVM_ERROR` / `UVM_FATAL`.
 
-Toolchain: Verilator 5.050 built from source (apt 5.020 cannot compile
+Toolchain: Verilator 5.050 built from source, plus `z3` (or `cvc5`) on `PATH`
+for `make uvm-vcs-vlt`: Verilator solves constrained `randomize()` at run time
+with it, and without one every test stops at `cfg randomize failed` (apt 5.020 cannot compile
 uvm-core; keep `VERILATOR_ROOT` unset), uvm-core cloned at the pinned commit
 into `dv/uvm/verilator/uvm-core` (or `UVM_HOME=<uvm-core>/src`). CI builds
 Verilator once and caches it.

@@ -7,7 +7,8 @@
 #   make run COV=1  + code / assertion coverage (-cm), merged report with urg
 #   make vlt-check  build and run the same file on Verilator >= 5.030 with
 #                   Accellera uvm-core: a portability check where VCS is not
-#                   installed (covergroups / SVA are what Verilator supports)
+#                   installed (covergroups / SVA are what Verilator supports).
+#                   Needs z3 or cvc5 on PATH: Verilator's randomize() solver.
 #
 # No `vcs` on PATH: `run` prints "n/a" and exits 0 (a skip, not a pass).
 # =============================================================================

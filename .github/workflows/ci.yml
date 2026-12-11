@@ -93,10 +93,15 @@ jobs:
             python3 zlib1g-dev
           git clone --depth 1 -b "$VERILATOR_REF" https://github.com/verilator/verilator /tmp/vsrc
           cd /tmp/vsrc && autoconf && ./configure --prefix="$HOME/verilator" && make -j"$(nproc)" && make install
+      - name: z3 (Verilator solves randomize() constraints at run time with it)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
       - name: Tool versions
         run: |
           echo "$HOME/verilator/bin" >> "$GITHUB_PATH"
           "$HOME/verilator/bin/verilator" --version
+          z3 --version
       - name: make uvm (UVM env on Verilator)
         run: make uvm
       - name: make uvm-vcs-vlt (single-file VCS env, portability run on Verilator)
