@@ -224,9 +224,11 @@ __marimo__/
 
 # ---- RTL/DV build artifacts -------------------------------------------------
 obj_dir/
+obj_dir_trace/
 sim_build/
+wave_build/
 results.xml
-dump.fst
+*.fst
 *.vcd
 coverage.dat
 coverage.info

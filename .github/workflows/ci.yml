@@ -24,6 +24,10 @@ jobs:
           python3 -c "import cocotb; print('cocotb', cocotb.__version__)"
       - name: make regress
         run: make regress
+      - name: Waves - GTKWave sessions vs fresh dumps (headless load via xvfb)
+        run: |
+          sudo apt-get install -y gtkwave xvfb
+          make wave-check-all
 
   coverage:
     name: coverage

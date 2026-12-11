@@ -1,6 +1,6 @@
 # cocotb runner for uet_axi_bridge (invoked by the repo-root Makefile).
 # Directed bench on Icarus (cocotb 1.9.2). Select one test with TESTCASE=<name>;
-# dump waves with WAVES=1.
+# dump waves with WAVES=1 (see below and dv/waves/README.md).
 
 TOPLEVEL_LANG = verilog
 SIM          ?= icarus
@@ -40,8 +40,18 @@ export PYTHONPATH := $(abspath .):$(PYTHONPATH)
 # Icarus needs SystemVerilog turned on; -I resolves `include "uet_pkg.sv"`.
 COMPILE_ARGS += -g2012 -I $(RTL_DIR)
 
+# WAVES=1: VCD of the whole design via dv/waves/wave_dump.sv, one file per
+# run (wave_build/<TESTCASE, or "all">.vcd; WAVE_FILE overrides). Built in its
+# own wave_build/ so toggling WAVES never reuses a sim.vvp compiled without the
+# dump module. cocotb's own WAVES handling (a single <toplevel>.fst that every
+# test overwrites) is switched off in favour of this.
 ifeq ($(WAVES),1)
-    PLUSARGS += -fst
+override WAVES := 0
+SIM_BUILD := wave_build
+WAVE_FILE ?= $(SIM_BUILD)/$(if $(TESTCASE),$(TESTCASE),all).vcd
+VERILOG_SOURCES += $(abspath ../waves/wave_dump.sv)
+COMPILE_ARGS += -s uet_wave_dump
+PLUSARGS += +dumpfile=$(abspath $(WAVE_FILE))
 endif
 
 ifdef TESTCASE
@@ -65,4 +75,4 @@ smoke:
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
 clean::
-	rm -rf sim_build __pycache__ results.xml dump.fst
+	rm -rf sim_build wave_build __pycache__ results.xml
