@@ -110,9 +110,17 @@ Done since, per `../DV_STANDARDS.md`:
 7. **Coverage** — `make coverage` (`dv/verilator/sim_main.cpp`, Verilator
    `--coverage`): a hand-rolled C++ harness replays the directed + out-of-order
    + a short random scenario and emits `coverage.info` (lcov) at the repo root.
-   Current line coverage **86.3 %** (480/556), above the 80 % floor (it was
-   98.3 % before the live-status CSRs and the truncated-frame abort path, which
-   the C++ harness does not drive; the cocotb and UVM benches cover those).
+   Current line coverage **97.3 %** (541/556). Besides the directed / OOO /
+   random replay, the harness drives the live-status CSRs, truncated frames
+   (abort) under AW / W / B / TX / RX back-pressure, a high memory region
+   (base `0xFFFF_FFFF_FFFF_0000`) with PSN wrap-around, all-ones / all-zeros
+   junk frames, CSR full-range values and a 256-PSN window released by one gap
+   fill. The 15 lines left are structural: constant outputs (`AWBURST`, AXI-Lite
+   `BRESP`/`RRESP` always OKAY, upper `STATUS` bits), the upper bits of the
+   32-bit beat / packet counters and the 8-bit burst counters (bounded lengths
+   and bursts never reach them), and the unreachable `default:` states.
+   Mutation-checked: the scoreboard without gap release fails the window
+   release check, a CSR that never sets `TRUNC_ERR` fails the abort check.
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
    k-induction (unbounded proof) and cover for four blocks.

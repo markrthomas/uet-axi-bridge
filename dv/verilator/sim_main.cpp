@@ -12,7 +12,10 @@
 //   * TX AXI4-Stream sink
 // It replays the directed scenarios the cocotb bench covers (sizes, unaligned
 // offsets, 4 KB split, bad R_Key, out-of-bounds, zero-length, out-of-order
-// delivery, soft reset) and a short pseudo-random burst, then writes the
+// delivery, soft reset), a short pseudo-random burst, then the corners the
+// later RTL added: live-status CSRs, truncated frames (abort) under AW / W / B /
+// TX / RX back-pressure, a high memory region with PSN wrap-around, junk frames,
+// and a full 256-PSN window released by one gap fill. Then it writes the
 // coverage database. A handful of inline sanity checks guard against the
 // harness silently driving a dead DUT.
 //
@@ -35,9 +38,11 @@
 static const uint16_t CSR_CTRL = 0x00, CSR_STATUS = 0x04, CSR_MR_BASE_LO = 0x08,
                       CSR_MR_BASE_HI = 0x0C, CSR_MR_LEN = 0x10,
                       CSR_MR_RKEY = 0x14, CSR_BASE_PSN = 0x18,
-                      CSR_RX_PKT_CNT = 0x1C, CSR_ID = 0x20;
+                      CSR_RX_PKT_CNT = 0x1C, CSR_ID = 0x20, CSR_EXP_PSN = 0x24,
+                      CSR_COMMIT_CNT = 0x28;
 static const uint32_t CTRL_ENABLE = 1u << 0, CTRL_SOFT_RESET = 1u << 1;
-static const uint32_t STS_RKEY_ERR = 1u << 1, STS_BOUNDS_ERR = 1u << 2;
+static const uint32_t STS_RKEY_ERR = 1u << 1, STS_BOUNDS_ERR = 1u << 2,
+                      STS_TRUNC_ERR = 1u << 3;
 
 static const uint64_t MR_BASE = 0x1'0000'0000ull;
 static const uint32_t RKEY = 0xCAFED00Du;
@@ -80,17 +85,23 @@ struct MemSlave {
   enum { IDLE, DATA, RESP } st = IDLE;
   uint64_t aligned = 0;
   uint32_t awlen = 0, beat = 0;
-  bool throttle = false;
+  bool throttle = false;      // random wready
+  bool stall_aw = false;      // random awready + B delay (reaches the DMA wait states)
   uint32_t lfsr = 0xACE1u;
+  uint32_t bdly = 0, nb = 0;
+  uint32_t step() { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); return lfsr; }
 
   void drive() {
-    dut->m_axi_awready = (st == IDLE);
+    bool awr = (st == IDLE);
+    if (stall_aw && awr) awr = step() & 1;
+    dut->m_axi_awready = awr;
     // wready: high in DATA, optionally throttled to exercise the stall path
     bool wr = (st == DATA);
     if (throttle && wr) { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); wr = lfsr & 1; }
     dut->m_axi_wready = wr;
-    dut->m_axi_bvalid = (st == RESP);
-    dut->m_axi_bresp = 0;
+    dut->m_axi_bvalid = (st == RESP) && bdly == 0;
+    // the bridge ignores BRESP (documented); alternate it so the port toggles
+    dut->m_axi_bresp = (st == RESP) ? ((nb & 1) ? 2 : 0) : 0;
   }
   void sample() {
     switch (st) {
@@ -111,11 +122,13 @@ struct MemSlave {
           for (int L = 0; L < 64; L++)
             if ((ws >> L) & 1) mem[aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
           if (beat == awlen) check(dut->m_axi_wlast, "wlast not set on final beat");
-          if (beat == awlen) st = RESP; else beat++;
+          if (beat == awlen) { st = RESP; bdly = stall_aw ? (step() & 3) : 0; }
+          else beat++;
         }
         break;
       case RESP:
-        if (dut->m_axi_bready) st = IDLE;
+        if (bdly) bdly--;
+        else if (dut->m_axi_bready) { st = IDLE; nb++; }
         break;
     }
   }
@@ -123,7 +136,13 @@ struct MemSlave {
 
 // ---- TX sink ----------------------------------------------------------------
 struct TxSink {
-  void drive() { dut->m_axis_tx_tready = 1; }
+  bool throttle = false;
+  uint32_t lfsr = 0x1D2Bu;
+  void drive() {
+    bool r = true;
+    if (throttle) { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); r = lfsr & 1; }
+    dut->m_axis_tx_tready = r;
+  }
   void sample() {
     if (dut->m_axis_tx_tvalid && dut->m_axis_tx_tready) {
       uint16_t cum = (wide_byte(dut->m_axis_tx_tdata, 44) << 8) |
@@ -138,6 +157,9 @@ struct Beat { std::vector<uint8_t> bytes; size_t off; uint64_t keep; bool last; 
 struct RxDriver {
   std::deque<Beat> q;
   bool active = false;
+  bool gaps = false;          // random TVALID gaps
+  uint32_t lfsr = 0x3A5Fu;
+  bool hold = false;          // a presented beat stays presented until taken
 
   void push_packet(const std::vector<uint8_t>& pkt) {
     size_t n = pkt.size();
@@ -150,7 +172,12 @@ struct RxDriver {
     }
   }
   void drive() {
+    if (gaps && !hold && !q.empty()) {
+      lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u);
+      if (lfsr & 1) { dut->s_axis_rx_tvalid = 0; dut->s_axis_rx_tlast = 0; active = false; return; }
+    }
     if (!q.empty()) {
+      hold = true;
       const Beat& b = q.front();
       wide_set(dut->s_axis_rx_tdata, b.bytes, b.off);
       dut->s_axis_rx_tkeep = b.keep;
@@ -164,7 +191,7 @@ struct RxDriver {
     }
   }
   void sample() {
-    if (!q.empty() && dut->s_axis_rx_tvalid && dut->s_axis_rx_tready) q.pop_front();
+    if (!q.empty() && dut->s_axis_rx_tvalid && dut->s_axis_rx_tready) { q.pop_front(); hold = false; }
   }
   bool idle() const { return q.empty(); }
 };
@@ -278,7 +305,7 @@ static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
                                         bool gen_payload = true,
                                         uint64_t eth_dst = 0, uint64_t eth_src = 0,
                                         uint32_t ip_src = 0, uint32_t ip_dst = 0,
-                                        uint16_t udp_sport = 0) {
+                                        uint16_t udp_sport = 0, uint16_t msg_id = 0) {
   std::vector<uint8_t> p(74, 0);
   auto be = [&](size_t at, uint64_t v, int n) {
     for (int i = 0; i < n; i++) p[at + i] = (v >> (8 * (n - 1 - i))) & 0xFF;
@@ -291,7 +318,7 @@ static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
   p[42] = 0x12; p[43] = 0;                                   // PDS ctl/flags
   be(44, psn, 2);                                            // PSN
   p[50] = 0x01; p[51] = 0x03;                                // SES opcode/flags
-  be(52, 0, 2);                                              // msg_id
+  be(52, msg_id, 2);                                         // msg_id
   be(54, rkey, 4); be(58, offset, 8); be(66, (uint32_t)length, 4);
   if (gen_payload)
     for (int i = 0; i < length; i++) p.push_back((uint8_t)((i * 7 + psn) & 0xFF));
@@ -394,6 +421,96 @@ int main(int argc, char** argv) {
     drain(40000);
   }
   memslv.throttle = false;
+
+  // ---- CSR corners: no-strobe writes, live-status reads, full-range values --
+  axil_write(CSR_CTRL, 0, 0xE);                        // byte 0 not strobed: ignored
+  axil_write(CSR_STATUS, 0xF, 0xE);                    // W1C byte not strobed: ignored
+  check(axil_read(CSR_EXP_PSN) == 25, "EXP_PSN after OOO (26-29 never sent)");
+  check(axil_read(CSR_COMMIT_CNT) > 4, "COMMIT_CNT counts commits");
+  for (uint16_t a : {CSR_MR_BASE_LO, CSR_MR_BASE_HI, CSR_MR_LEN, CSR_MR_RKEY, CSR_BASE_PSN}) {
+    axil_write(a, 0xFFFFFFFFu);
+    uint32_t m = (a == CSR_BASE_PSN) ? 0xFFFFu : 0xFFFFFFFFu;
+    check((axil_read(a) & m) == m, "CSR all-ones readback");
+    axil_write(a, 0);
+  }
+  // junk on the wire: all-ones / all-zeros frames (rejected by format, but every
+  // header field the parser decodes toggles), a runt, a wrapping descriptor
+  {
+    std::vector<uint8_t> ones(130, 0xFF), zeros(130, 0x00), runt(40, 0xA5);
+    rx.push_packet(ones); rx.push_packet(zeros); rx.push_packet(runt);
+    drain(2000);
+  }
+
+  // ---- everything back-pressured, with truncated frames (abort path) --------
+  // a truncated frame is retransmitted whole with the same PSN, as a UET
+  // sender would after the missing ACK
+  auto config = [&](uint64_t base, uint32_t len, uint16_t psn0) {
+    axil_write(CSR_MR_BASE_LO, (uint32_t)(base & 0xFFFFFFFF));
+    axil_write(CSR_MR_BASE_HI, (uint32_t)(base >> 32));
+    axil_write(CSR_MR_LEN, len);
+    axil_write(CSR_MR_RKEY, RKEY);
+    axil_write(CSR_BASE_PSN, psn0);
+    axil_write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET);
+    for (int i = 0; i < 4; i++) tick();
+  };
+  config(MR_BASE, 0x8000, 100);
+  rx.push_packet(build_write(0, RKEY, 0xFFFFFFFFFFFFFFC0ull, -1, false)); // wraps 2^64
+  drain(2000);
+  memslv.throttle = true; memslv.stall_aw = true; tx.throttle = true; rx.gaps = true;
+  int acks0 = ack_count, ntrunc = 0;
+  for (int i = 0; i < 16; i++) {
+    int len = 65 + (rnd() % 1400);
+    uint64_t off = rnd() % (0x8000 - len);
+    std::vector<uint8_t> pkt = build_write(100 + i, RKEY, off, len);
+    if (i % 3 == 1) {                                    // cut short, then resend
+      std::vector<uint8_t> cut(pkt.begin(), pkt.begin() + 75 + (rnd() % (len - 1)));
+      rx.push_packet(cut); ntrunc++;
+    }
+    rx.push_packet(pkt);
+    drain(60000);
+  }
+  for (int k = 0; k < 200; k++) tick();   // a coalesced ACK may still be pending
+  // TX is throttled, so the framer may coalesce ACKs: the last one is cumulative
+  check(ack_count > acks0 && ack_cums.back() == 116, "final ACK cum PSN 116 (no ACK for cut frames)");
+  check(axil_read(CSR_EXP_PSN) == 116, "EXP_PSN after back-pressured run");
+  check(ntrunc > 0 && (axil_read(CSR_STATUS) & STS_TRUNC_ERR), "TRUNC_ERR set");
+  axil_write(CSR_STATUS, STS_TRUNC_ERR);
+  check((axil_read(CSR_STATUS) & STS_TRUNC_ERR) == 0, "TRUNC_ERR cleared (W1C)");
+
+  // ---- high memory region + PSN wrap 0xFFF8 -> 0x0007, all-ones addressing ---
+  const uint64_t HI_BASE = 0xFFFFFFFFFFFF0000ull;
+  config(HI_BASE, 0x8000, 0xFFF8);
+  for (int i = 0; i < 16; i++) {
+    int len = 1 + (rnd() % 1500);
+    uint64_t off = (i == 15) ? 0x8000 - len : rnd() % (0x8000 - len);
+    bool o = i & 1;
+    rx.push_packet(build_write((uint16_t)(0xFFF8 + i), RKEY, off, len, true,
+                               o ? 0xFFFFFFFFFFFFull : 0, o ? 0xFFFFFFFFFFFFull : 0,
+                               o ? 0xFFFFFFFFu : 0, o ? 0xFFFFFFFFu : 0,
+                               o ? 0xFFFF : 0, o ? 0xFFFF : 0));
+    drain(60000);
+  }
+  check(axil_read(CSR_EXP_PSN) == 8, "EXP_PSN wrapped past 0xFFFF");
+  check(mem.count(HI_BASE + 0x7FFF) == 1, "write at the top of the high region");
+  memslv.throttle = false; memslv.stall_aw = false; tx.throttle = false; rx.gaps = false;
+  config(MR_BASE, 0x8000, 0);                           // address bits back down
+  rx.push_packet(build_write(0, RKEY, 0x40, 300));
+  drain(20000);
+
+  // ---- whole-window release: PSN 1..255 held out of order, then PSN 0 ---------
+  // advances base_psn by the full 256 window in one commit
+  config(MR_BASE, 0x8000, 0x200);
+  int acks1 = ack_count;
+  for (int i = 1; i < 256; i++) rx.push_packet(build_write(0x200 + i, RKEY, 64 * i, 1));
+  drain(400000);
+  check(axil_read(CSR_EXP_PSN) == 0x200, "EXP_PSN held at the gap");
+  rx.push_packet(build_write(0x200, RKEY, 0, 1));
+  drain(20000);
+  for (int k = 0; k < 200; k++) tick();
+  check(axil_read(CSR_EXP_PSN) == 0x300, "gap fill released the whole 256 window");
+  check(ack_count - acks1 == 256 && ack_cums.back() == 0x300, "256 ACKs, last cum 0x300");
+  axil_write(0xFFC, 0x5A5A5A5Au);                       // top of the CSR space: ignored
+  check(axil_read(0xFFC) == 0, "unmapped read returns 0");
 
   check(ack_count > 0, "TX framer emitted ACKs");
   check(burst_count > 0, "AXI write bursts observed");
