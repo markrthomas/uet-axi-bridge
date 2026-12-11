@@ -34,6 +34,10 @@ CTRL_SOFT_RESET = 1 << 1
 
 BEAT_BYTES = 64
 
+# IPv4 total length of a UET RDMA-Write = this + ses.length
+# (mirrors uet_pkg::IP_TOTLEN_OVERHEAD; IPv4 20 + UDP 8 + PDS 8 + SES 24)
+IP_TOTLEN_OVERHEAD = 60
+
 
 # ---- AXI4-Lite master -------------------------------------------------------
 class AxiLiteMaster:
@@ -261,13 +265,16 @@ def build_uet_write(psn=0, msg_id=0, rkey=0, offset=0, length=None,
                     payload=None, *, ethertype=0x0800, ip_proto=0x11,
                     udp_dport=0x4EEE, pds_ctl=0x12, ses_opcode=0x01,
                     ses_flags=0x03, eth_dst=0, eth_src=0, ip_src=0, ip_dst=0,
-                    udp_sport=0):
+                    udp_sport=0, ip_len=None):
     """Build a 74-byte prologue + payload, all big-endian (see register_map.md).
 
     `length` is the on-wire ses.length field. If None it tracks len(payload);
     if payload is None, `length` bytes of a simple ramp are generated. The two
     can be set independently to exercise bounds checking without large stimulus.
     eth/ip/udp src+dst let a test check the ACK address swap.
+    `ip_len` is the IPv4 total-length field. If None it is what the headers
+    claim, 60 + ses.length (IPv4 20 + UDP 8 + PDS 8 + SES 24); the bridge
+    rejects a packet whose two lengths disagree.
     """
     if payload is None:
         gen_len = length if length is not None else 0
@@ -282,6 +289,9 @@ def build_uet_write(psn=0, msg_id=0, rkey=0, offset=0, length=None,
     p[12:14] = ethertype.to_bytes(2, "big")
     # IPv4
     p[14] = 0x45
+    if ip_len is None:
+        ip_len = IP_TOTLEN_OVERHEAD + length
+    p[16:18] = (ip_len & 0xFFFF).to_bytes(2, "big")   # total length
     p[22] = 64              # ttl
     p[23] = ip_proto
     p[26:30] = ip_src.to_bytes(4, "big")

@@ -29,10 +29,14 @@ package uet_pkg;
   localparam int unsigned PDS_LEN     = 8;           // RUD request header
   localparam int unsigned SES_LEN     = 24;          // RDMA-Write header (subset)
   localparam int unsigned PROLOGUE_LEN = OUTER_LEN + PDS_LEN + SES_LEN; // 74
+  // IPv4 total length of an RDMA-Write = IP_TOTLEN_OVERHEAD + ses.length
+  // (IPv4 20 + UDP 8 + PDS 8 + SES 24); mirrored in dv/cocotb/bfm.py
+  localparam logic [15:0] IP_TOTLEN_OVERHEAD = 16'd60;
 
   // outer header byte offsets
   localparam int unsigned OFF_ETHERTYPE = 12;
   localparam int unsigned OFF_IP_VERIHL = 14;
+  localparam int unsigned OFF_IP_TOTLEN = 16;  // 2B, IPv4 total length
   localparam int unsigned OFF_IP_PROTO  = 23;
   localparam int unsigned OFF_UDP_DPORT = 36;
   // PDS (offset 42)

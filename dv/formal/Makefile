@@ -4,6 +4,8 @@
 #   uet_csr          AXI4-Lite handshake + register-file semantics
 #   uet_pds_tracker  PSN-scoreboard invariants (no skipped PSNs, exact SACK)
 #   uet_axi_dma_wr   AXI4 write-master rules, 4 KB split, packet accounting
+#   uet_rx_parser    framing, accept/status (65-bit bounds, IPv4 length check),
+#                    descriptor decode, payload beats / TKEEP / bytes
 #   uet_axi_dma_wr_data  same DMA, -D FV_DMA_DATA: exact WSTRB + payload byte
 #                    placement (one-hot payload, see uet_axi_dma_wr_props.svh)
 #
@@ -38,7 +40,7 @@ REPO    := $(abspath ../..)
 RTL     := $(REPO)/rtl
 BUILD   := build
 
-JOBS    := uet_csr uet_pds_tracker uet_axi_dma_wr uet_axi_dma_wr_data
+JOBS    := uet_csr uet_pds_tracker uet_axi_dma_wr uet_axi_dma_wr_data uet_rx_parser
 
 # A job proves module MOD_<job> (default: the job name) with harness
 # fv_<MOD>.sv; DEFS_<job> adds read_verilog defines, CHPARAM_<job> a chparam.
@@ -53,6 +55,15 @@ mod = $(or $(MOD_$(1)),$(1))
 # tracker jobs are a little faster incremental, so it is per job.
 SMTOPTS_uet_axi_dma_wr      := --noincr
 SMTOPTS_uet_axi_dma_wr_data := --noincr
+SMTOPTS_uet_rx_parser       := --noincr
+DEFS_uet_rx_parser          := -D FV_RX_WELLFORMED
+# Not in JOBS: reproduces the known limitation (a frame the MAC truncates below
+# its IPv4 length leaves the DMA owed payload). `make finding-uet_rx_parser_trunc`
+# passes when the counterexample is still found; see docs/PLAN.md open points.
+MOD_uet_rx_parser_trunc     := uet_rx_parser
+DEFS_uet_rx_parser_trunc    := -D FV_RX_TRUNC_CHECK
+SMTOPTS_uet_rx_parser_trunc := --noincr
+FINDINGS                    := uet_rx_parser_trunc
 
 CHPARAM_uet_pds_tracker    := chparam -set FV_WIN $(FV_WIN) fv_uet_pds_tracker;
 
@@ -68,8 +79,12 @@ DEPTH_COV_uet_axi_dma_wr   := 12
 DEPTH_BMC_uet_axi_dma_wr_data := 6
 DEPTH_IND_uet_axi_dma_wr_data := 2
 DEPTH_COV_uet_axi_dma_wr_data := 0
+DEPTH_BMC_uet_rx_parser    := 8
+DEPTH_IND_uet_rx_parser    := 3
+DEPTH_COV_uet_rx_parser    := 8
+DEPTH_BMC_uet_rx_parser_trunc := 8
 
-.PHONY: all bmc prove cover clean $(addprefix bmc-,$(JOBS)) \
+.PHONY: all bmc prove cover clean $(addprefix finding-,$(FINDINGS)) $(addprefix bmc-,$(JOBS)) \
         $(addprefix prove-,$(JOBS)) $(addprefix cover-,$(JOBS))
 
 all: bmc prove cover
@@ -82,7 +97,7 @@ cover: $(addprefix cover-,$(JOBS))
 # rtl/ -> Yosys-readable copies (imports stripped, package names qualified)
 $(BUILD)/src.stamp: yosys_compat.py $(wildcard $(RTL)/*.sv)
 	$(PYTHON) yosys_compat.py $(RTL)/uet_pkg.sv $(BUILD)/src \
-	    $(RTL)/uet_csr.sv $(RTL)/uet_pds_tracker.sv $(RTL)/uet_axi_dma_wr.sv
+	    $(RTL)/uet_csr.sv $(RTL)/uet_pds_tracker.sv $(RTL)/uet_axi_dma_wr.sv $(RTL)/uet_rx_parser.sv
 	@touch $@
 
 $(BUILD)/fv_%.smt2: $(BUILD)/src.stamp $(wildcard fv_*.sv *.svh)
@@ -113,6 +128,15 @@ $(addprefix cover-,$(JOBS)): cover-%: $(BUILD)/fv_%.smt2
 	    --dump-vcd $(BUILD)/$*_cover%.vcd $< > $(BUILD)/$*_cover.log 2>&1 \
 	  && echo "[FORMAL] $*: cover PASS (all reached)" \
 	  || { tail -20 $(BUILD)/$*_cover.log; echo "[FORMAL] $*: cover FAIL"; exit 1; }
+
+# expected-failure jobs: pass when BMC still finds the documented counterexample
+$(addprefix finding-,$(FINDINGS)): finding-%: $(BUILD)/fv_%.smt2
+	@echo "[FORMAL] $*: known-limitation check (expect a counterexample)"
+	@if $(SMTBMC) -s $(SOLVER) $(SMTOPTS) $(SMTOPTS_$*) --presat -t $(DEPTH_BMC_$*) \
+	    --dump-vcd $(BUILD)/$*_bmc.vcd $< > $(BUILD)/$*_bmc.log 2>&1; then \
+	  echo "[FORMAL] $*: no counterexample any more - limitation fixed? update docs/PLAN.md"; exit 1; \
+	else grep -m1 'Assert failed' $(BUILD)/$*_bmc.log; \
+	  echo "[FORMAL] $*: counterexample reproduced (trace $(BUILD)/$*_bmc.vcd)"; fi
 
 clean:
 	rm -rf $(BUILD)

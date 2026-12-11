@@ -62,22 +62,22 @@ module uet_rx_parser
   // ---- big-endian field extractors -----------------------------------------
   localparam int unsigned WIN_W = 560;        // {beat1[47:0], beat0}
 
-  function automatic logic [15:0] be16(input logic [WIN_W-1:0] w, input int off);
-    return {w[8*off +: 8], w[8*(off+1) +: 8]};
+  // (Verilog-2005 function forms so the Yosys frontend used by `make formal`
+  // reads them, too)
+  function automatic [15:0] be16(input [WIN_W-1:0] w, input integer off);
+    be16 = {w[8*off +: 8], w[8*(off+1) +: 8]};
   endfunction
-  function automatic logic [31:0] be32(input logic [WIN_W-1:0] w, input int off);
-    return {w[8*off +: 8], w[8*(off+1) +: 8], w[8*(off+2) +: 8], w[8*(off+3) +: 8]};
+  function automatic [31:0] be32(input [WIN_W-1:0] w, input integer off);
+    be32 = {w[8*off +: 8], w[8*(off+1) +: 8], w[8*(off+2) +: 8], w[8*(off+3) +: 8]};
   endfunction
-  function automatic logic [63:0] be64(input logic [WIN_W-1:0] w, input int off);
-    return {w[8*off +: 8], w[8*(off+1) +: 8], w[8*(off+2) +: 8], w[8*(off+3) +: 8],
+  function automatic [63:0] be64(input [WIN_W-1:0] w, input integer off);
+    be64 = {w[8*off +: 8], w[8*(off+1) +: 8], w[8*(off+2) +: 8], w[8*(off+3) +: 8],
             w[8*(off+4) +: 8], w[8*(off+5) +: 8], w[8*(off+6) +: 8], w[8*(off+7) +: 8]};
   endfunction
 
-  function automatic logic [KEEP_W-1:0] keepmask(input int n);
-    logic [KEEP_W-1:0] m;
-    m = '0;
-    for (int i = 0; i < KEEP_W; i++) m[i] = (i < n);
-    return m;
+  // lanes 0..n-1 set (n = 0..64)
+  function automatic [KEEP_W-1:0] keepmask(input [6:0] n);
+    for (int i = 0; i < KEEP_W; i++) keepmask[i] = (i[6:0] < n);
   endfunction
 
   // ---- FSM ------------------------------------------------------------------
@@ -97,12 +97,13 @@ module uet_rx_parser
   logic [WIN_W-1:0] win;
   assign win = {s_axis_rx_tdata[47:0], d0};
 
-  logic [15:0] ethertype, udp_dport, h_psn, h_msgid;
+  logic [15:0] ethertype, ip_totlen, udp_dport, h_psn, h_msgid;
   logic [7:0]  ip_proto, pds_ctl, ses_opc;
   logic [31:0] h_rkey, h_len;
   logic [63:0] h_offset;
 
   assign ethertype = be16(win, OFF_ETHERTYPE);
+  assign ip_totlen = be16(win, OFF_IP_TOTLEN);
   assign ip_proto  = win[8*OFF_IP_PROTO +: 8];
   assign udp_dport = be16(win, OFF_UDP_DPORT);
   assign pds_ctl   = win[8*OFF_PDS_CTL +: 8];
@@ -113,18 +114,26 @@ module uet_rx_parser
   assign h_offset  = be64(win, OFF_SES_OFFS);
   assign h_len     = be32(win, OFF_SES_LEN);
 
-  logic        format_ok, rkey_ok, bounds_ok, accept;
-  logic [63:0] bounds_end, target_addr;
+  logic        format_ok, len_ok, rkey_ok, bounds_ok, accept;
+  logic [64:0] bounds_end;      // 65 bits: offset + length must not wrap
+  logic [63:0] target_addr;
+
+  // The descriptor goes to the DMA at beat 1, before the frame's real size is
+  // known, so the two length claims must agree (33-bit sum: a huge ses.length
+  // cannot wrap into a match). A frame the MAC truncates below its own IPv4
+  // length is not caught here; see docs/PLAN.md, open points.
+  assign len_ok    = ({17'd0, ip_totlen} == ({1'b0, h_len} + {17'd0, IP_TOTLEN_OVERHEAD}));
 
   assign format_ok = (ethertype == ETHERTYPE_IPV4)
+                   & len_ok
                    & (ip_proto  == IP_PROTO_UDP)
                    & (udp_dport == UET_UDP_PORT)
                    & (pds_ctl[7:4] == PDS_TYPE_RUD_REQ)
                    & (pds_ctl[3:0] == PDS_NEXTHDR_SES)
                    & (ses_opc   == UET_OP_RDMA_WRITE);
   assign rkey_ok     = (h_rkey == cfg_mr_rkey);
-  assign bounds_end  = h_offset + {32'd0, h_len};
-  assign bounds_ok   = (bounds_end <= {32'd0, cfg_mr_len});
+  assign bounds_end  = {1'b0, h_offset} + {33'd0, h_len};
+  assign bounds_ok   = (bounds_end <= {33'd0, cfg_mr_len});
   assign target_addr = cfg_mr_base + h_offset;
   assign accept      = format_ok & rkey_ok & bounds_ok;
 
@@ -155,7 +164,7 @@ module uet_rx_parser
   always_comb begin
     m_pl_tvalid = 1'b0;
     m_pl_tdata  = pay_pay;
-    m_pl_tkeep  = keepmask({25'd0, this_bytes});
+    m_pl_tkeep  = keepmask(this_bytes);
     m_pl_tlast  = (rem <= 32'd64);
     unique case (state)
       S_PAY: begin
@@ -246,5 +255,10 @@ module uet_rx_parser
   // ---- silence unused header/keep bits --------------------------------------
   logic _unused;
   assign _unused = &{1'b0, win, s_axis_rx_tkeep, dprev};
+
+`ifdef FORMAL
+  // framing, accept / status, descriptor and payload properties; see the file
+  `include "uet_rx_parser_props.svh"
+`endif
 
 endmodule

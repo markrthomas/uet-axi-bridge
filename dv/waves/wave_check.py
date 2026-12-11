@@ -76,6 +76,8 @@ TESTS = {
     "rx_accept":          {"s_axis_rx_tvalid": 1, "u_rx_parser.state": 1, "sts_rx_pkt_inc": 1},
     "rx_rkey_error":      {"s_axis_rx_tvalid": 1, "sts_rkey_err": 1, "u_csr.err_rkey": 1},
     "rx_bounds_error":    {"s_axis_rx_tvalid": 1, "sts_bounds_err": 1, "u_csr.err_bounds": 1},
+    "rx_bounds_wrap":     {"s_axis_rx_tvalid": 1, "sts_bounds_err": 1, "u_csr.err_bounds": 1},
+    "rx_iplen_mismatch":  {"s_axis_rx_tvalid": 2, "rx_desc_valid": 1, "m_axi_awvalid": 1},
     "soft_reset":         {"cfg_soft_reset": 1},
     "write_sizes":        dict(_W),
     "write_unaligned":    dict(_W),

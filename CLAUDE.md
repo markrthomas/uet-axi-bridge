@@ -15,7 +15,7 @@ block. This inherits the workspace SOPs in `../CLAUDE.md` and the DV standard in
 ```
 rtl/        uet_pkg.sv, uet_csr.sv, uet_rx_parser.sv, uet_axi_bridge.sv (top)
 dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
-dv/formal/  yosys-smtbmc proofs (fv_*.sv harnesses, uet_axi_dma_wr_props.svh)
+dv/formal/  yosys-smtbmc proofs (fv_*.sv harnesses, <module>_props.svh)
 dv/waves/   WAVES=1 dump module, per-test GTKWave sessions, wave_check.py
 dv/verilator/ Verilator coverage harness (sim_main.cpp); `trace` = FST build
 dv/uvm/     (reserved) UVM bench
@@ -31,22 +31,23 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
-| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs) (`dv/formal/`) |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (`dv/formal/`) |
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
-| `make wave-check-all` | dump + check all 11 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
+| `make wave-check-all` | dump + check all 13 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
 | `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
 | `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` |
 | `make clean` | remove build artifacts |
 
 ## Status (v1 datapath complete)
 
-Done and green (`make regress`, 11 cocotb tests): `uet_pkg`, `uet_csr`
+Done and green (`make regress`, 13 cocotb tests): `uet_pkg`, `uet_csr`
 (AXI4-Lite), `uet_rx_parser` (parse + validation + realign + payload stream),
 `uet_axi_dma_wr` (AXI4-MM write: lane placement, 4 KB split, `wstrb`,
 single-outstanding), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
 (ACK frames), and the top wiring all six. Verified: CSR, RX validation, in-order
 placement (1 B–1000 B), unaligned offsets, 4 KB split, backpressure, in-order
-ACK + address swap, out-of-order delivery (PSN 3→1→4→2).
+ACK + address swap, out-of-order delivery (PSN 3→1→4→2), wrapping-offset bounds
+error, IPv4/SES length mismatch.
 
 Also green: `make stress` (seeded random cocotb bench vs. a Python golden
 memory + PSN-scoreboard model) and `make coverage` (Verilator `--coverage` C++
@@ -56,10 +57,16 @@ Also green: `make formal` — unbounded proofs (k-induction) for the CSR AXI4-Li
 slave + register semantics and the PSN-scoreboard invariants (tracker proved at
 `WIN = 32`; the RTL is parametric, the bridge uses 256), and the DMA write
 engine (AXI4 write-master rules, 4 KB split, packet accounting; exact WSTRB +
-byte placement with free payload), all covers reached.
+byte placement with free payload), and the RX parser (framing, accept/status
+incl. 65-bit bounds + IPv4 length check, descriptor decode, payload beats /
+TKEEP / bytes for whole frames), all covers reached.
 
-Next (see `docs/PLAN.md`): formal on the RX parser; a CSR for the current
-`base_psn` / commit count.
+Known limitation: a frame the MAC truncates below its IPv4 length still leaves
+the DMA waiting (`make -C dv/formal finding-uet_rx_parser_trunc` reproduces it;
+not in the gate).
+
+Next (see `docs/PLAN.md`): a CSR for the current `base_psn` / commit count; an
+abort path for truncated frames.
 
 ## Conventions
 
