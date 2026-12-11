@@ -235,3 +235,15 @@ results.xml
 *.vcd
 coverage.dat
 coverage.info
+
+# UVM envs
+dv/uvm/verilator/uvm-core/
+dv/uvm/*/logs/
+dv/uvm/vcs/obj_vlt/
+dv/uvm/vcs/simv
+dv/uvm/vcs/simv.daidir/
+dv/uvm/vcs/csrc/
+dv/uvm/vcs/ucli.key
+dv/uvm/vcs/vc_hdrs.h
+dv/uvm/vcs/cov.vdb/
+dv/uvm/vcs/cov_report/

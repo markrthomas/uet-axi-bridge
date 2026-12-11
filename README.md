@@ -43,8 +43,19 @@ make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser (~8 min)
 make waves      # dump test_ooo_delivery + open dv/waves/ooo_delivery.gtkw
 make wave-<t>   # same for any directed test; wave-check-all checks all 15
 make trace      # Verilator harness FST trace (dv/verilator/trace.fst)
-make ci         # regress + coverage + formal + wave-check-all
+make uvm        # UVM env on Verilator >= 5.030 + uvm-core (dv/uvm/verilator)
+make uvm-vcs    # single-file UVM env for Synopsys VCS (dv/uvm/vcs)
+make uvm-vcs-vlt  # that same file run on Verilator + uvm-core
+make ci         # regress + coverage + formal + wave-check-all + the UVM targets
 ```
+
+**UVM:** two benches, [`dv/uvm/README.md`](dv/uvm/README.md). `dv/uvm/verilator`
+runs on Verilator `--timing` with Accellera uvm-core; `dv/uvm/vcs/uet_uvm_tb.sv`
+is a one-file env for VCS (constrained-random items, covergroups, SVA, a UVM
+register model with hw-reset + bit-bash). Both drive random traffic with every
+reject / abort kind, out-of-order PSNs and back-pressure on every channel, and
+check each written byte, the ACK sequence against a PSN-window model and the
+final CSRs. Both are mutation-checked.
 
 **Waves:** `WAVES=1` on the cocotb bench dumps a per-test VCD
 (`dv/cocotb/wave_build/test_<t>.vcd`). `dv/waves/` holds one grouped GTKWave
@@ -54,7 +65,8 @@ lacks, or if the test's key handshakes don't happen (for example ≥ 2 AW bursts
 for the 4 KB split). With `gtkwave` + `xvfb-run` it also loads each session in
 a headless GTKWave. See [`dv/waves/README.md`](dv/waves/README.md).
 
-Toolchain (pinned in the workspace `../dv_env.mk`): Verilator ≥ 5.03x,
+Toolchain (pinned in the workspace `../dv_env.mk`): Verilator ≥ 5.03x
+(UVM: 5.050 from source; apt 5.020 can lint/cover but not compile uvm-core),
 Icarus ≥ 12, cocotb 1.9.2; formal needs `yosys` (≥ 0.33, includes
 `yosys-smtbmc`) and `z3` (Ubuntu: `apt-get install yosys z3`); the GTKWave
 load check uses `gtkwave` + `xvfb` when present. BFMs are hand-rolled (no
@@ -75,7 +87,7 @@ the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5),
 the live-status CSRs, and truncated-frame aborts.
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
-golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
+golden model, and `make coverage` emits `coverage.info` (lcov) — **86.3 % line
 coverage** via a Verilator `--coverage` C++ harness.
 
 `make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's
@@ -103,3 +115,9 @@ out and the sender retransmits; `STATUS.TRUNC_ERR` is set. Proved for any
 frame (`uet_rx_parser_any`, DMA abort properties) and run end to end in
 `test_rx_truncated_frame` (three cut points, with and without AXI
 back-pressure), which hung the bridge before.
+
+The UVM SVA then found that zero-fill beats took WDATA from the payload bus,
+which the parser does not hold while TVALID is low, so WDATA could change
+under WVALID with WREADY low. Zero-fill beats now carry WDATA = 0, and the DMA
+formal job leaves TDATA free while TVALID is low, so it proves W stable across
+an abort.

@@ -133,7 +133,9 @@ module uet_axi_dma_wr
     m_axi_awlen   = burst_beats - 8'd1;
     m_axi_awvalid = (state == S_AW);
 
-    m_axi_wdata   = beat_data;
+    // zero-fill beats carry no strobes and no data: the payload bus is not
+    // held while TVALID is low, so W must not follow it (AXI W stability)
+    m_axi_wdata   = zfill ? '0 : beat_data;
     m_axi_wstrb   = zfill ? '0 : lanemask(lo_i, hi_i);
     m_axi_wlast   = (burst_rem == 8'd1);
     m_axi_wvalid  = (state == S_W) & ((g < pl_beats) ? (s_pl_tvalid | ab) : 1'b1);

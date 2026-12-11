@@ -110,8 +110,9 @@ Done since, per `../DV_STANDARDS.md`:
 7. **Coverage** — `make coverage` (`dv/verilator/sim_main.cpp`, Verilator
    `--coverage`): a hand-rolled C++ harness replays the directed + out-of-order
    + a short random scenario and emits `coverage.info` (lcov) at the repo root.
-   Current line coverage **98.3 %** (532/541), well above the 80 % floor; the
-   residual is unreachable `default:` safety states.
+   Current line coverage **86.3 %** (480/556), above the 80 % floor (it was
+   98.3 % before the live-status CSRs and the truncated-frame abort path, which
+   the C++ harness does not drive; the cocotb and UVM benches cover those).
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
    k-induction (unbounded proof) and cover for four blocks.
@@ -216,6 +217,23 @@ Done since, per `../DV_STANDARDS.md`:
     presented beat, committing, more bursts, waiting on payload). cocotb
     `test_rx_truncated_frame`: three cut points, with and without AXI
     back-pressure; it hung the bridge before.
+
+12. **UVM** (`dv/uvm/`, `make uvm`, `make uvm-vcs`, `make uvm-vcs-vlt`) — two
+    benches with the same reference model: one on Verilator `--timing` +
+    uvm-core (split files), one single-file env for VCS (constrained-random
+    items, covergroups, interface SVA, UVM register model with hw-reset and
+    bit-bash). Random mixes of good and reject / abort packets (bad R_Key,
+    out of bounds, wrapping offset, IPv4 length mismatch, truncated then
+    retransmitted, long frame, runt, not UET, duplicate PSN), out-of-order PSN
+    groups and random back-pressure on every channel; checks every written
+    byte, completeness, the ACK sequence against the PSN-window model, AXI
+    rules and the final CSRs. Mutation-checked (DMA carry shift, no gap
+    release, R_Key check removed, ACK PSN off by one, zero-fill WDATA). The
+    VCS env runs on Verilator in CI; it has not been run on VCS itself here.
+    The interface SVA found that zero-fill beats took WDATA from the unheld
+    payload bus (W changed under WVALID with WREADY low); fixed (WDATA = 0 on
+    zero-fill beats), and the DMA formal job now leaves TDATA free while TVALID
+    is low so the W-stability proof covers it (it fails on the old RTL).
 
 Known edge: the DMA's 32-bit
 `total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are

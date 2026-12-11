@@ -8,6 +8,9 @@
 # print "n/a" and exit 0 only when their tools are missing — a stub is not a pass.
 # Waves: WAVES=1 on the cocotb bench, per-test GTKWave sessions in dv/waves/
 # (wave-<test>, waves, wave-check-all); Verilator FST trace via `trace`.
+# UVM: `uvm` (dv/uvm/verilator, Verilator >= 5.030 + uvm-core) and `uvm-vcs`
+# (dv/uvm/vcs, single-file env for Synopsys VCS; `uvm-vcs-vlt` runs that same
+# file on Verilator). Each prints "n/a" and exits 0 when its tool is missing.
 # =============================================================================
 
 VERILATOR ?= verilator
@@ -20,7 +23,7 @@ RTL_SRCS := $(RTL_DIR)/uet_pkg.sv $(RTL_DIR)/uet_csr.sv \
             $(RTL_DIR)/uet_axi_bridge.sv
 
 .PHONY: default help lint sim regress coverage formal stress ci cocotb clean \
-        waves wave-check-all trace
+        waves wave-check-all trace uvm uvm-vcs uvm-vcs-vlt
 
 default: help
 
@@ -32,7 +35,10 @@ help:
 	@echo "  coverage   Verilator --coverage C++ harness -> coverage.info (lcov)"
 	@echo "  formal     BMC + k-induction + cover: CSR, PSN scoreboard, DMA, RX parser"
 	@echo "  stress     randomized cocotb bench vs. a Python golden model"
-	@echo "  ci         regress + coverage + formal + wave-check-all"
+	@echo "  uvm        UVM env on Verilator >= 5.030 + uvm-core (dv/uvm/verilator; SEEDS=, NPKT=)"
+	@echo "  uvm-vcs    single-file UVM env on Synopsys VCS (dv/uvm/vcs; COV=1 for -cm + urg)"
+	@echo "  uvm-vcs-vlt  the single-file VCS env run on Verilator + uvm-core (portability check)"
+	@echo "  ci         regress + coverage + formal + wave-check-all + uvm + uvm-vcs + uvm-vcs-vlt"
 	@echo "  waves      = wave-ooo_delivery"
 	@echo "  wave-<t>   run cocotb test_<t> with a VCD dump, check dv/waves/<t>.gtkw against"
 	@echo "             it, open it in GTKWave if a display is available"
@@ -105,13 +111,27 @@ trace:
 	python3 dv/waves/wave_check.py check vlt dv/verilator/trace.fst
 	@echo "trace: open with: gtkwave -a dv/waves/vlt.gtkw dv/verilator/trace.fst"
 
-ci: regress coverage formal wave-check-all
+# ---- UVM -------------------------------------------------------------------
+UVM_ARGS := $(if $(SEEDS),SEEDS="$(SEEDS)") $(if $(NPKT),NPKT=$(NPKT))
+
+uvm:
+	$(MAKE) -C dv/uvm/verilator run VERILATOR=$(VERILATOR) $(UVM_ARGS)
+
+uvm-vcs:
+	$(MAKE) -C dv/uvm/vcs run $(UVM_ARGS)
+
+uvm-vcs-vlt:
+	$(MAKE) -C dv/uvm/vcs vlt-check VERILATOR=$(VERILATOR) $(UVM_ARGS)
+
+ci: regress coverage formal wave-check-all uvm uvm-vcs uvm-vcs-vlt
 	@echo "ci: OK"
 
 clean:
 	$(MAKE) -C dv/cocotb clean
 	$(MAKE) -C dv/verilator clean
 	$(MAKE) -C dv/formal clean
+	$(MAKE) -C dv/uvm/verilator clean
+	$(MAKE) -C dv/uvm/vcs clean
 	rm -rf obj_dir coverage.info coverage.dat
 	find . -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "clean: OK"
