@@ -119,7 +119,9 @@ module uet_axi_bridge #(
     .sts_busy       (sts_busy),
     .sts_rx_pkt_inc (sts_rx_pkt_inc),
     .sts_rkey_err   (sts_rkey_err),
-    .sts_bounds_err (sts_bounds_err)
+    .sts_bounds_err (sts_bounds_err),
+    .sts_commit_inc (commit_valid),
+    .sts_exp_psn    (pds_base_psn)
   );
 
   uet_rx_parser u_rx_parser (
@@ -210,9 +212,5 @@ module uet_axi_bridge #(
     .m_axis_tx_tready (m_axis_tx_tready),
     .m_axis_tx_tlast  (m_axis_tx_tlast)
   );
-
-  // pds_base_psn is for observation only (not yet surfaced in a CSR)
-  logic _unused;
-  assign _unused = &{1'b0, pds_base_psn};
 
 endmodule

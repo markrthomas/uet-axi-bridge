@@ -12,7 +12,10 @@
 //     whenever the slave is not holding an un-accepted response;
 //   * register semantics: byte-strobed writes land exactly, registers hold
 //     otherwise, CTRL.soft_reset is a 1-cycle pulse, reads return the value
-//     the register held when the read was accepted (ID, unmapped -> 0).
+//     the register held when the read was accepted (ID, live EXP_PSN,
+//     unmapped -> 0); RX_PKT_CNT / COMMIT_CNT count each pulse once, clear
+//     on soft reset and read back exactly (checked inside uet_csr.sv, which
+//     can see the counters).
 //
 // Run by dv/formal/Makefile (BMC + k-induction + cover). Research/DV model.
 // =============================================================================
@@ -34,7 +37,9 @@ module fv_uet_csr (
     input  wire        sts_busy,
     input  wire        sts_rx_pkt_inc,
     input  wire        sts_rkey_err,
-    input  wire        sts_bounds_err
+    input  wire        sts_bounds_err,
+    input  wire        sts_commit_inc,
+    input  wire [15:0] sts_exp_psn
 );
   wire        awready, wready, bvalid, arready, rvalid;
   wire [1:0]  bresp, rresp;
@@ -56,7 +61,8 @@ module fv_uet_csr (
       .cfg_mr_base(cfg_mr_base), .cfg_mr_len(cfg_mr_len),
       .cfg_mr_rkey(cfg_mr_rkey), .cfg_base_psn(cfg_base_psn),
       .sts_busy(sts_busy), .sts_rx_pkt_inc(sts_rx_pkt_inc),
-      .sts_rkey_err(sts_rkey_err), .sts_bounds_err(sts_bounds_err));
+      .sts_rkey_err(sts_rkey_err), .sts_bounds_err(sts_bounds_err),
+      .sts_commit_inc(sts_commit_inc), .sts_exp_psn(sts_exp_psn));
 
   // ---- start in reset -------------------------------------------------------
   reg f_past_valid = 1'b0;
@@ -188,7 +194,9 @@ module fv_uet_csr (
           uet_pkg::CSR_MR_RKEY:    begin assert (rdata == $past(cfg_mr_rkey)); end
           uet_pkg::CSR_BASE_PSN:   begin assert (rdata[15:0] == $past(cfg_base_psn)); end
           uet_pkg::CSR_ID:         begin assert (rdata == uet_pkg::UET_ID_VALUE); end
-          uet_pkg::CSR_STATUS, uet_pkg::CSR_RX_PKT_CNT: ;
+          uet_pkg::CSR_EXP_PSN:    begin assert (rdata == {16'd0, $past(sts_exp_psn)}); end
+          // counters: checked in uet_csr.sv (`ifdef FORMAL), which sees them
+          uet_pkg::CSR_STATUS, uet_pkg::CSR_RX_PKT_CNT, uet_pkg::CSR_COMMIT_CNT: ;
           default:                 begin assert (rdata == 32'd0); end
         endcase
       end
@@ -204,6 +212,7 @@ module fv_uet_csr (
     cover (b_hs);                                              // a write completes
     cover (r_hs && f_araddr == uet_pkg::CSR_ID);               // ID read back
     cover (cfg_soft_reset);                                    // soft-reset pulse
+    cover (r_hs && f_araddr == uet_pkg::CSR_COMMIT_CNT && rdata == 32'd2); // 2 commits read
     cover (f_nwr == 3'd2 && r_hs);                             // 2 writes then a read
     cover ($past(bvalid && !bready) && b_hs);                  // B back-pressured
   end

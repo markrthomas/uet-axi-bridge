@@ -41,7 +41,7 @@ make stress     # randomized cocotb bench vs. a Python golden model
 make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
 make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser (~8 min)
 make waves      # dump test_ooo_delivery + open dv/waves/ooo_delivery.gtkw
-make wave-<t>   # same for any directed test; wave-check-all checks all 13
+make wave-<t>   # same for any directed test; wave-check-all checks all 14
 make trace      # Verilator harness FST trace (dv/verilator/trace.fst)
 make ci         # regress + coverage + formal + wave-check-all
 ```
@@ -65,11 +65,13 @@ load check uses `gtkwave` + `xvfb` when present. BFMs are hand-rolled (no
 **v1 datapath complete (green):** CSR (AXI4-Lite), RX parser (parse + R_Key /
 bounds validation + payload realignment + streaming), AXI4-MM DMA write engine
 (lane placement for unaligned offsets, 4 KB-boundary burst splitting, `wstrb`),
-256-bit PSN scoreboard, and TX ACK framer. `make regress` runs 13 cocotb tests:
+256-bit PSN scoreboard, and TX ACK framer; CSRs expose the live next-expected
+PSN (`EXP_PSN`) and a commit count. `make regress` runs 14 cocotb tests:
 CSR smoke, RX validation (incl. a wrapping offset and an IPv4/SES length
 mismatch), soft reset, in-order placement (1 B–1000 B), unaligned
 offsets, 4 KB split, AXI/RX backpressure, in-order ACK with address swap, and
-the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5).
+the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5),
+and the live-status CSRs.
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
 golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
@@ -95,5 +97,4 @@ limitation:** a frame the MAC itself truncates below its IPv4 length can still
 leave the DMA waiting; `make -C dv/formal finding-uet_rx_parser_trunc`
 reproduces it (see `docs/PLAN.md`, open points).
 
-**Next:** a CSR exposing the live `base_psn` / commit count; an abort path for
-truncated frames. See `docs/PLAN.md`.
+**Next:** an abort path for truncated frames. See `docs/PLAN.md`.

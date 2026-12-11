@@ -20,6 +20,8 @@ CSR_MR_RKEY    = 0x14
 CSR_BASE_PSN   = 0x18
 CSR_RX_PKT_CNT = 0x1C
 CSR_ID         = 0x20
+CSR_EXP_PSN    = 0x24   # RO live next-expected PSN (cumulative ACK point)
+CSR_COMMIT_CNT = 0x28   # RO packets fully written (each one ACKed)
 
 UET_ID_VALUE   = 0x55455401
 

@@ -25,6 +25,8 @@ are accepted (`OKAY`) and have no effect.
 | `0x18` | `BASE_PSN`   | RW     | `0x0000_0000` | Initial expected packet sequence number |
 | `0x1C` | `RX_PKT_CNT` | RO     | `0x0000_0000` | Count of accepted (valid) UET packets |
 | `0x20` | `ID`         | RO     | `0x55455401` | Block ID / version: ASCII `"UET"` + version `0x01` |
+| `0x24` | `EXP_PSN`    | RO     | `0x0000_0000` | Live next-expected PSN (cumulative ACK point), `[15:0]` |
+| `0x28` | `COMMIT_CNT` | RO     | `0x0000_0000` | Count of packets fully written to memory (each one ACKed) |
 
 \* `STATUS` error bits are **write-1-to-clear**: writing a `1` to a sticky error
 bit clears it; writing `0` leaves it unchanged. `STATUS[0]` (`ACTIVE`) is
@@ -79,6 +81,21 @@ Cleared by `CTRL.SOFT_RESET`.
 
 Constant `0x55455401`: bytes `0x55 0x45 0x54` = ASCII `"UET"`, low byte `0x01`
 = major version. Lets software probe the block.
+
+### `EXP_PSN` (`0x24`, RO)
+
+`[15:0]`: the PSN scoreboard's live next-expected PSN, i.e. the oldest PSN not
+yet written: the cumulative-ACK point the next ACK will carry. Starts at
+`BASE_PSN` after `CTRL.SOFT_RESET`; advances when the oldest missing packet
+commits (out-of-order arrivals beyond a gap leave it unchanged). `[31:16]`
+read `0`.
+
+### `COMMIT_CNT` (`0x28`, RO)
+
+Count of packets whose payload has been fully written (last write response
+received) and committed to the scoreboard; each one produces an ACK. Differs
+from `RX_PKT_CNT` while a packet is still being written. Cleared by
+`CTRL.SOFT_RESET`.
 
 ---
 

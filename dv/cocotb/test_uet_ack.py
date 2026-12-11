@@ -11,7 +11,8 @@ from cocotb.triggers import ClockCycles, RisingEdge
 
 from bfm import (AxiLiteMaster, AxisRxDriver, AxiMemSlave, AxisTxMonitor,
                  build_uet_write, PDS_TYPE_ACK, UET_UDP_PORT,
-                 CSR_CTRL, CTRL_ENABLE, CTRL_SOFT_RESET)
+                 CSR_CTRL, CTRL_ENABLE, CTRL_SOFT_RESET, CSR_EXP_PSN,
+                 CSR_COMMIT_CNT, CSR_RX_PKT_CNT)
 from test_uet_bridge import configure_mr, wait_mem, ramp, MR_BASE, RKEY, CLK_NS
 
 
@@ -98,3 +99,37 @@ async def test_ooo_delivery(dut):
     for psn, (off, p) in blocks.items():
         assert mem.read(MR_BASE + off, 1024) == p, f"PSN {psn} misplaced at off 0x{off:X}"
     dut._log.info("out-of-order delivery test OK (cums=%s)", cums)
+
+
+@cocotb.test()
+async def test_csr_live_status(dut):
+    """EXP_PSN tracks the scoreboard's next-expected PSN and COMMIT_CNT counts
+    packets fully written (one ACK each); a rejected packet changes neither,
+    and SOFT_RESET clears the count and reloads EXP_PSN from BASE_PSN."""
+    axil, rx, mem, tx = await setup_ack(dut)
+    await configure_mr(axil, base_psn=1)
+    await axil.write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET)   # latch base_psn=1
+    await ClockCycles(dut.clk, 4)
+    assert await axil.read(CSR_EXP_PSN) == 1
+    assert await axil.read(CSR_COMMIT_CNT) == 0
+
+    # PSN 3 (gap), 1, then 2 fills it: EXP_PSN 1 -> 2 -> 4
+    for n, (psn, exp) in enumerate(((3, 1), (1, 2), (2, 4)), start=1):
+        p = ramp(96, psn)
+        await rx.send(build_uet_write(psn=psn, rkey=RKEY, offset=psn * 0x100, payload=p))
+        await wait_acks(dut, tx, n)
+        assert await axil.read(CSR_EXP_PSN) == exp, f"EXP_PSN after PSN {psn}"
+        assert await axil.read(CSR_COMMIT_CNT) == n, f"COMMIT_CNT after PSN {psn}"
+
+    # rejected (bad R_Key): counted by neither register
+    await rx.send(build_uet_write(psn=4, rkey=RKEY ^ 1, offset=0, payload=ramp(32)))
+    await ClockCycles(dut.clk, 40)
+    assert await axil.read(CSR_COMMIT_CNT) == 3
+    assert await axil.read(CSR_EXP_PSN) == 4
+    assert await axil.read(CSR_RX_PKT_CNT) == 3
+
+    await axil.write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET)
+    await ClockCycles(dut.clk, 4)
+    assert await axil.read(CSR_COMMIT_CNT) == 0, "SOFT_RESET did not clear COMMIT_CNT"
+    assert await axil.read(CSR_EXP_PSN) == 1, "SOFT_RESET did not reload EXP_PSN"
+    dut._log.info("CSR live-status test OK")
