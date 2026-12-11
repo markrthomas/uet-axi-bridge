@@ -84,6 +84,8 @@ TESTS = {
     "write_4k_split":     dict(_W, m_axi_awvalid=2, m_axi_bvalid=2),     # >= 2 bursts
     "write_backpressure": dict(_W, m_axi_wready=2),                      # stalled W
     "ack_inorder":        {"ack_valid": 1, "m_axis_tx_tvalid": 1},
+    "csr_live_status":    {"s_axil_arvalid": 8, "commit_valid": 3, "u_pds.base_psn": 3,
+                           "cfg_soft_reset": 2},
     "ooo_delivery":       {"commit_valid": 4, "ack_valid": 4, "m_axis_tx_tvalid": 4,
                            "u_pds.base_psn": 2},
 }

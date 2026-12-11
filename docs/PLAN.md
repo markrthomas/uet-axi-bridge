@@ -95,9 +95,10 @@ OSS gate = cocotb on Icarus (cocotb 1.9.2), hand-rolled BFMs. Phases:
    AW/W-ready + RX backpressure. ✅
 
 Implemented across `dv/cocotb/test_uet_bridge.py` (phases 1–2, 5) and
-`dv/cocotb/test_uet_ack.py` (phases 3–4): 13 tests, all green via `make regress`
+`dv/cocotb/test_uet_ack.py` (phases 3–4): 14 tests, all green via `make regress`
 (`test_rx_bounds_wrap` and `test_rx_iplen_mismatch` added with the RX-parser
-formal work, see below).
+formal work, see below; `test_csr_live_status` with the `EXP_PSN` /
+`COMMIT_CNT` registers).
 
 Done since, per `../DV_STANDARDS.md`:
 
@@ -189,8 +190,15 @@ Done since, per `../DV_STANDARDS.md`:
    per test), and, with `gtkwave` + `xvfb-run`, that GTKWave resolves every
    trace headless.
 
-Still to do: a CSR exposing the live `base_psn` / commit count; an abort path
-for truncated frames (open points). Known edge: the DMA's 32-bit
+10. **Live-status CSRs** — `EXP_PSN` (`0x24`, the scoreboard's live
+    next-expected PSN) and `COMMIT_CNT` (`0x28`, packets fully written and
+    ACKed, cleared by soft reset). Formal: reads return the value at
+    acceptance; both counters count each pulse once and clear on soft reset
+    (mutation-checked: soft reset keeping the count, counting accepts instead
+    of commits, `EXP_PSN` returning `BASE_PSN`). cocotb:
+    `test_csr_live_status`.
+
+Still to do: an abort path for truncated frames (open points). Known edge: the DMA's 32-bit
 `total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are
 bounded by `MR_LEN`; the proof assumes ≤ 9000 B).
 

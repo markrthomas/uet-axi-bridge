@@ -43,14 +43,16 @@ module uet_csr
     input  logic         sts_busy,         // >=1 transaction in flight
     input  logic         sts_rx_pkt_inc,   // pulse: accepted packet
     input  logic         sts_rkey_err,     // pulse: rkey mismatch drop
-    input  logic         sts_bounds_err    // pulse: bounds violation drop
+    input  logic         sts_bounds_err,   // pulse: bounds violation drop
+    input  logic         sts_commit_inc,   // pulse: packet fully written (commit)
+    input  logic [15:0]  sts_exp_psn       // live next-expected PSN (scoreboard)
 );
 
   // ---- registers ------------------------------------------------------------
   logic        ctrl_enable;
   logic [31:0] mr_base_lo, mr_base_hi;
   logic [31:0] mr_len, mr_rkey, base_psn;
-  logic [31:0] rx_pkt_cnt;
+  logic [31:0] rx_pkt_cnt, commit_cnt;
   logic        err_rkey, err_bounds;
 
   assign cfg_enable   = ctrl_enable;
@@ -120,6 +122,7 @@ module uet_csr
       mr_rkey      <= 32'd0;
       base_psn     <= 32'd0;
       rx_pkt_cnt   <= 32'd0;
+      commit_cnt   <= 32'd0;
       err_rkey     <= 1'b0;
       err_bounds   <= 1'b0;
       soft_reset_q <= 1'b0;
@@ -154,10 +157,12 @@ module uet_csr
       // soft reset clears scoreboard-visible state
       if (soft_reset_q) begin
         rx_pkt_cnt <= 32'd0;
+        commit_cnt <= 32'd0;
         err_rkey   <= 1'b0;
         err_bounds <= 1'b0;
       end else begin
         if (sts_rx_pkt_inc) rx_pkt_cnt <= rx_pkt_cnt + 32'd1;
+        if (sts_commit_inc) commit_cnt <= commit_cnt + 32'd1;
         if (sts_rkey_err)   err_rkey   <= 1'b1;
         if (sts_bounds_err) err_bounds <= 1'b1;
       end
@@ -202,6 +207,8 @@ module uet_csr
           CSR_BASE_PSN:   s_axil_rdata <= base_psn;
           CSR_RX_PKT_CNT: s_axil_rdata <= rx_pkt_cnt;
           CSR_ID:         s_axil_rdata <= UET_ID_VALUE;
+          CSR_EXP_PSN:    s_axil_rdata <= {16'd0, sts_exp_psn};
+          CSR_COMMIT_CNT: s_axil_rdata <= commit_cnt;
           default:        s_axil_rdata <= 32'd0;
         endcase
       end else if (s_axil_rvalid && s_axil_rready) begin
@@ -219,6 +226,29 @@ module uet_csr
   always @(*) if (f_past_valid && rst_n) begin
     assert (aw_en == !(s_axil_awready || s_axil_bvalid));
     assert (!(s_axil_arready && s_axil_rvalid));
+  end
+
+  // Counter semantics, against a model kept from the status ports alone: each
+  // pulse counts once, soft reset wins over a same-cycle pulse, and a read
+  // returns the count at the cycle the read was accepted.
+  reg [31:0] f_rx, f_commit;
+  always @(posedge clk)
+    if (!rst_n || cfg_soft_reset) begin
+      f_rx <= 32'd0; f_commit <= 32'd0;
+    end else begin
+      f_rx     <= f_rx     + {31'd0, sts_rx_pkt_inc};
+      f_commit <= f_commit + {31'd0, sts_commit_inc};
+    end
+  reg        f_rd_cnt;
+  reg [31:0] f_rd_val;
+  always @(posedge clk) begin
+    f_rd_cnt <= s_axil_arready && s_axil_arvalid && !s_axil_rvalid &&
+                (araddr_q == CSR_RX_PKT_CNT || araddr_q == CSR_COMMIT_CNT);
+    f_rd_val <= (araddr_q == CSR_RX_PKT_CNT) ? f_rx : f_commit;
+  end
+  always @(*) if (f_past_valid && rst_n) begin
+    assert (rx_pkt_cnt == f_rx && commit_cnt == f_commit);
+    if (f_rd_cnt) assert (s_axil_rvalid && s_axil_rdata == f_rd_val);
   end
 `endif
 

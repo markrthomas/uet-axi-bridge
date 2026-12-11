@@ -83,6 +83,8 @@ package uet_pkg;
   localparam logic [11:0] CSR_BASE_PSN   = 12'h18;
   localparam logic [11:0] CSR_RX_PKT_CNT = 12'h1C;
   localparam logic [11:0] CSR_ID         = 12'h20;
+  localparam logic [11:0] CSR_EXP_PSN    = 12'h24;   // RO live next-expected PSN
+  localparam logic [11:0] CSR_COMMIT_CNT = 12'h28;   // RO packets written + ACKed
 
   localparam logic [31:0] UET_ID_VALUE = 32'h5545_5401; // "UET" + v1
 
