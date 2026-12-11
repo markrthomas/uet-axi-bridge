@@ -20,6 +20,9 @@
 // =============================================================================
 #include <verilated.h>
 #include "Vuet_axi_bridge.h"
+#if VM_TRACE
+#include <verilated_fst_c.h>   // `make trace`: --trace-fst build (obj_dir_trace/)
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +45,12 @@ static const uint32_t RKEY = 0xCAFED00Du;
 // ===========================================================================
 static VerilatedContext* ctx = nullptr;
 static Vuet_axi_bridge* dut = nullptr;
+#if VM_TRACE
+// Trace time is in half-cycles (2 per tick) so both clock edges are visible;
+// ctx time stays at one unit per cycle as before.
+static VerilatedFstC* tfp = nullptr;
+static uint64_t trace_t = 0;
+#endif
 
 // Byte-addressable golden/observed host memory written over AXI4-MM.
 static std::map<uint64_t, uint8_t> mem;
@@ -219,11 +228,17 @@ static void tick() {
   // 1. every driver/slave presents its outputs for this cycle
   memslv.drive(); tx.drive(); rx.drive(); axil.drive();
   dut->clk = 0; dut->eval();        // settle combinational with current DUT regs
+#if VM_TRACE
+  tfp->dump(trace_t++);
+#endif
   // 2. sample the master-driven (combinational) handshakes + data *this* cycle,
   //    i.e. BEFORE the rising edge advances the DUT to the next beat.
   memslv.sample(); tx.sample(); rx.sample();
   // 3. rising edge: DUT sequential state commits the transfers just observed
   dut->clk = 1; dut->eval();
+#if VM_TRACE
+  tfp->dump(trace_t++);
+#endif
   // 4. the CSR's slave outputs are registered, so sample them after the edge
   axil.sample();
   ctx->timeInc(1);
@@ -286,7 +301,15 @@ static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
 int main(int argc, char** argv) {
   ctx = new VerilatedContext;
   ctx->commandArgs(argc, argv);
+#if VM_TRACE
+  ctx->traceEverOn(true);
+#endif
   dut = new Vuet_axi_bridge{ctx};
+#if VM_TRACE
+  tfp = new VerilatedFstC;
+  dut->trace(tfp, 99);
+  tfp->open("trace.fst");
+#endif
 
   // reset
   dut->clk = 0; dut->rst_n = 0;
@@ -375,6 +398,10 @@ int main(int argc, char** argv) {
   check(burst_count > 0, "AXI write bursts observed");
 
   dut->final();
+#if VM_TRACE
+  tfp->close();
+  delete tfp;
+#endif
   // write the coverage database for verilator_coverage
 #if VM_COVERAGE
   ctx->coveragep()->write("coverage.dat");

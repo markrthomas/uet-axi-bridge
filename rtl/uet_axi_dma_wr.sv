@@ -55,11 +55,10 @@ module uet_axi_dma_wr
     output logic [15:0]       commit_psn
 );
 
-  function automatic logic [KEEP_W-1:0] lanemask(input int lo, input int hi);
-    logic [KEEP_W-1:0] m;
-    m = '0;
-    for (int i = 0; i < KEEP_W; i++) m[i] = (i >= lo) && (i <= hi);
-    return m;
+  // lanes lo..hi set (Verilog-2005 function form: read by Yosys for formal)
+  function automatic [KEEP_W-1:0] lanemask(input [5:0] lo, input [5:0] hi);
+    for (int i = 0; i < KEEP_W; i++)
+      lanemask[i] = (i[5:0] >= lo) && (i[5:0] <= hi);
   endfunction
 
   typedef enum logic [2:0] { S_IDLE, S_AW, S_W, S_B, S_DONE } state_e;
@@ -82,7 +81,7 @@ module uet_axi_dma_wr
   logic [63:0] end_pos;                     // lane_start + len (shifted span)
   logic [63:0] g_byte;                      // 64 * g
   logic [63:0] hi_raw;
-  int          lo_i, hi_i;
+  logic [5:0]  lo_i, hi_i;               // first / last strobed lane of beat g
   logic [DATA_W-1:0] beat_data, pl_cur;
 
   assign end_pos = {58'd0, lane_start} + {32'd0, len_q};
@@ -90,15 +89,17 @@ module uet_axi_dma_wr
   assign hi_raw  = end_pos - 64'd1 - g_byte;
 
   always_comb begin
-    lo_i = (g == 32'd0) ? int'(lane_start) : 0;
-    hi_i = (hi_raw >= 64'd63) ? 63 : int'(hi_raw[5:0]);
+    lo_i = (g == 32'd0) ? lane_start : 6'd0;
+    hi_i = (hi_raw >= 64'd63) ? 6'd63 : hi_raw[5:0];
   end
 
   assign pl_cur    = (g < pl_beats) ? s_pl_tdata : '0;
   // left-shift current payload beat by lane_start bytes; OR in the carry-over
   // high bytes of the previous beat. (shift by 512 => 0, covers lane_start==0.)
-  assign beat_data = (pl_cur << ({26'd0, lane_start} * 32'd8))
-                   | (plp    >> ((32'd64 - {26'd0, lane_start}) * 32'd8));
+  // (bit shift amounts are byte counts * 8, written as concatenations so no
+  // multiplier is inferred: shift-by-512 when lane_start == 0 gives 0)
+  assign beat_data = (pl_cur << {lane_start, 3'b000})
+                   | (plp    >> {7'd64 - {1'b0, lane_start}, 3'b000});
 
   // ---- burst (AW) sizing (combinational) ------------------------------------
   logic [63:0] burst_start_addr;
@@ -197,5 +198,10 @@ module uet_axi_dma_wr
   // ---- silence unused inputs (length is authoritative, not tkeep/tlast) -----
   logic _unused;
   assign _unused = &{1'b0, s_pl_tkeep, s_pl_tlast, m_axi_bresp, s_desc.msg_id};
+
+`ifdef FORMAL
+  // AXI4 write-master, packet and data-placement properties; see the file.
+  `include "uet_axi_dma_wr_props.svh"
+`endif
 
 endmodule

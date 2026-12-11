@@ -15,7 +15,9 @@ block. This inherits the workspace SOPs in `../CLAUDE.md` and the DV standard in
 ```
 rtl/        uet_pkg.sv, uet_csr.sv, uet_rx_parser.sv, uet_axi_bridge.sv (top)
 dv/cocotb/  cocotb directed bench (bfm.py, test_uet_bridge.py) — Icarus
-dv/formal/  yosys-smtbmc proofs (fv_uet_csr.sv, fv_uet_pds_tracker.sv)
+dv/formal/  yosys-smtbmc proofs (fv_*.sv harnesses, uet_axi_dma_wr_props.svh)
+dv/waves/   WAVES=1 dump module, per-test GTKWave sessions, wave_check.py
+dv/verilator/ Verilator coverage harness (sim_main.cpp); `trace` = FST build
 dv/uvm/     (reserved) UVM bench
 docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 ```
@@ -29,8 +31,11 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 98.3 % line |
-| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker` (`dv/formal/`) |
-| `make ci` | `regress` + `coverage` + `formal` |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs) (`dv/formal/`) |
+| `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
+| `make wave-check-all` | dump + check all 11 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
+| `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
+| `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` |
 | `make clean` | remove build artifacts |
 
 ## Status (v1 datapath complete)
@@ -49,10 +54,12 @@ harness in `dv/verilator/`, `coverage.info`/lcov at repo root, 98.3 % line).
 
 Also green: `make formal` — unbounded proofs (k-induction) for the CSR AXI4-Lite
 slave + register semantics and the PSN-scoreboard invariants (tracker proved at
-`WIN = 32`; the RTL is parametric, the bridge uses 256), all covers reached.
+`WIN = 32`; the RTL is parametric, the bridge uses 256), and the DMA write
+engine (AXI4 write-master rules, 4 KB split, packet accounting; exact WSTRB +
+byte placement with free payload), all covers reached.
 
-Next (see `docs/PLAN.md`): formal on the parser / DMA engine; a CSR for the
-current `base_psn` / commit count.
+Next (see `docs/PLAN.md`): formal on the RX parser; a CSR for the current
+`base_psn` / commit count.
 
 ## Conventions
 
@@ -64,7 +71,18 @@ current `base_psn` / commit count.
   (`dv/formal/yosys_compat.py` strips it and qualifies package names into
   `dv/formal/build/src`) and no `return` / `T'(x)` with a parameter `T`, so keep
   RTL functions Verilog-2005 style and spell parameter-width constants with
-  replication. In-RTL invariants go under `ifdef FORMAL` (Verilator/Icarus
-  never define it). Run smtbmc with `--unroll` — z3 4.8.12 stalls without it.
+  replication; write power-of-two scaling as concatenation, not `*` (a
+  multiplier sinks the solver). In-RTL invariants go under `ifdef FORMAL`
+  (Verilator/Icarus never define it); bigger property sets live in
+  `dv/formal/<module>_props.svh`, `include`d there (Yosys 0.33 has no
+  hierarchical references; write package names qualified in them). Run smtbmc
+  with `--unroll` (z3 4.8.12 stalls without it); add `--noincr` per job when
+  wide datapaths make incremental z3 crawl (the DMA jobs).
+- Waves / debug (DV env map for agents): `WAVES=1` on any cocotb run
+  (`make -C dv/cocotb sim WAVES=1 TESTCASE=test_<x>`) dumps the whole design to
+  `dv/cocotb/wave_build/<TESTCASE|all>.vcd` (`WAVE_FILE=` overrides), built in
+  its own `wave_build/`. The Verilator trace build is `make trace`. Sessions are
+  generated: edit the signal / activity table in `dv/waves/wave_check.py`, run
+  `python3 dv/waves/wave_check.py gen`, commit the `.gtkw` files with it.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py` — change both together.
