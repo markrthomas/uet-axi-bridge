@@ -39,11 +39,14 @@ make sim        # cocotb directed bench on Icarus
 make regress    # lint + sim (the fast gate)
 make stress     # randomized cocotb bench vs. a Python golden model
 make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
+make formal     # BMC + k-induction + cover: CSR AXI4-Lite, PSN scoreboard
 make ci         # regress + coverage + formal
 ```
 
 Toolchain (pinned in the workspace `../dv_env.mk`): Verilator ≥ 5.03x,
-Icarus ≥ 12, cocotb 1.9.2. BFMs are hand-rolled (no `cocotbext-axi`).
+Icarus ≥ 12, cocotb 1.9.2; formal needs `yosys` (≥ 0.33, includes
+`yosys-smtbmc`) and `z3` (Ubuntu: `apt-get install yosys z3`). BFMs are
+hand-rolled (no `cocotbext-axi`).
 
 ## Status
 
@@ -59,6 +62,10 @@ Beyond the fast gate: `make stress` runs seeded random streams against a Python
 golden model, and `make coverage` emits `coverage.info` (lcov) — **98.3 % line
 coverage** via a Verilator `--coverage` C++ harness.
 
-**Next:** SymbiYosys `formal` for the CSR handshake and PSN-scoreboard
-invariants (currently an n/a stub), per the workspace DV standard. See
-`docs/PLAN.md`.
+`make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's
+AXI4-Lite slave behaviour and register semantics, and the PSN scoreboard's
+invariants (exact SACK, never ACKs past an uncommitted PSN, progress,
+out-of-window no-op) for an arbitrary PSN; every cover is reachable.
+
+**Next:** formal on the parser / DMA write engine; a CSR exposing the live
+`base_psn`. See `docs/PLAN.md`.

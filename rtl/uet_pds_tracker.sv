@@ -1,7 +1,7 @@
 // =============================================================================
 // uet_pds_tracker.sv — PSN sliding-window scoreboard for RUD.
 //
-// A PSN_WIN (256) bit window anchored at base_psn. Bit j means "packet with
+// A WIN-bit (PSN_WIN = 256 in the bridge) window anchored at base_psn. Bit j means "packet with
 // PSN = base_psn + j has committed to host memory". On each committed write
 // (commit_valid, commit_psn) the matching bit is set and base_psn is advanced
 // across the contiguous run of leading 1s, so base_psn always equals the next
@@ -17,7 +17,11 @@
 
 module uet_pds_tracker
   import uet_pkg::*;
-(
+#(
+    // Window width. The bridge uses PSN_WIN (256); the logic is fully
+    // parametric so dv/formal can prove it on a smaller instance. Power of 2.
+    parameter int unsigned WIN = PSN_WIN
+) (
     input  logic              clk,
     input  logic              rst_n,
 
@@ -29,29 +33,33 @@ module uet_pds_tracker
 
     output logic              ack_valid,
     output logic [15:0]       ack_cum_psn,     // next expected PSN (= base_psn)
-    output logic [PSN_WIN-1:0] ack_sack,       // bit j = base_psn+j received
+    output logic [WIN-1:0]    ack_sack,       // bit j = base_psn+j received
     output logic [15:0]       base_psn
 );
 
-  logic [PSN_WIN-1:0] bitmap;
+  localparam int unsigned IW = $clog2(WIN);   // window index width
+  localparam int unsigned AW = IW + 1;        // advance: 0..WIN
+
+  logic [WIN-1:0] bitmap;
 
   // index of commit within the window
   logic [15:0]        idx16;
   logic               in_window;
-  logic [PSN_WIN-1:0] onehot, bitmap_set;
-  logic [8:0]         adv;
+  logic [WIN-1:0]     onehot, bitmap_set;
+  logic [AW-1:0]      adv;
 
   assign idx16     = commit_psn - base_psn;
-  assign in_window = commit_valid & (idx16 < PSN_WIN[15:0]);
-  assign onehot    = in_window ? (PSN_WIN'(1) << idx16[7:0]) : '0;
+  // (spelled without a parameter-sized cast so Yosys' frontend reads it too)
+  assign in_window = commit_valid & (idx16 < 16'(WIN));
+  assign onehot    = in_window ? ({{(WIN-1){1'b0}}, 1'b1} << idx16[IW-1:0]) : '0;
   assign bitmap_set = bitmap | onehot;
 
   // count the contiguous run of 1s starting at bit 0
   always_comb begin
-    adv = 9'd0;
-    for (int i = 0; i < PSN_WIN; i++)
-      if (bitmap_set[i] && (adv == i[8:0]))
-        adv = adv + 9'd1;
+    adv = '0;
+    for (int i = 0; i < WIN; i++)
+      if (bitmap_set[i] && (adv == i[AW-1:0]))
+        adv = adv + 1'b1;
   end
 
   always_ff @(posedge clk) begin
@@ -70,13 +78,25 @@ module uet_pds_tracker
     end else begin
       ack_valid <= 1'b0;
       if (commit_valid) begin
-        base_psn    <= base_psn + {7'd0, adv};
+        base_psn    <= base_psn + 16'(adv);
         bitmap      <= bitmap_set >> adv;
         ack_valid   <= 1'b1;
-        ack_cum_psn <= base_psn + {7'd0, adv};
+        ack_cum_psn <= base_psn + 16'(adv);
         ack_sack    <= bitmap_set >> adv;
       end
     end
   end
+
+`ifdef FORMAL
+  // Internal-state invariants for dv/formal/fv_uet_pds_tracker.sv: the ACK
+  // outputs are always a registered image of the live window.
+  reg f_past_valid = 1'b0;
+  always @(posedge clk) f_past_valid <= 1'b1;
+  always @(*) if (f_past_valid) begin
+    assert (ack_cum_psn == base_psn);
+    assert (ack_sack == bitmap);
+    assert (!bitmap[0]);          // base_psn is always a still-missing PSN
+  end
+`endif
 
 endmodule

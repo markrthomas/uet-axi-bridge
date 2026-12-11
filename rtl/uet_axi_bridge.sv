@@ -1,11 +1,9 @@
 // =============================================================================
 // uet_axi_bridge.sv — top-level structural wrapper.
 //
-// v1 foundation wiring: CSR block (uet_csr) + RX header parser (uet_rx_parser).
-// The AXI4-MM write engine (uet_axi_dma_wr), PSN scoreboard (uet_pds_tracker)
-// and TX ACK framer (uet_tx_framer) are the next step; until then the host-memory
-// write channels and the network TX stream are safely tied off, and the parser's
-// write descriptor is produced but not yet consumed.
+// v1 wiring: CSR block (uet_csr) -> RX header parser (uet_rx_parser) ->
+// AXI4-MM write engine (uet_axi_dma_wr) -> PSN scoreboard (uet_pds_tracker,
+// WIN = PSN_WIN) -> TX ACK framer (uet_tx_framer).
 //
 // Research/DV model, NOT a compliant UET or AXI implementation.
 // =============================================================================
