@@ -101,7 +101,7 @@ struct MemSlave {
     dut->m_axi_wready = wr;
     dut->m_axi_bvalid = (st == RESP) && bdly == 0;
     // the bridge ignores BRESP (documented); alternate it so the port toggles
-    dut->m_axi_bresp = (st == RESP) ? ((nb & 1) ? 2 : 0) : 0;
+    dut->m_axi_bresp = (st == RESP) ? (nb & 3) : 0;   // OKAY/EXOKAY/SLVERR/DECERR
   }
   void sample() {
     switch (st) {
@@ -509,6 +509,48 @@ int main(int argc, char** argv) {
   for (int k = 0; k < 200; k++) tick();
   check(axil_read(CSR_EXP_PSN) == 0x300, "gap fill released the whole 256 window");
   check(ack_count - acks1 == 256 && ack_cums.back() == 0x300, "256 ACKs, last cum 0x300");
+  // ---- largest legal packet: IPv4 total length 0xFFFF -> 65475 B payload, at
+  // lane 63 -> 1025 beats. Bounds the DMA beat counters (11 bits live).
+  {
+    const int MAXLEN = 65535 - 60;
+    config(MR_BASE, 0x20000, 0x400);
+    int acks2 = ack_count;
+    size_t before = mem.size();
+    rx.push_packet(build_write(0x400, RKEY, 63, MAXLEN));
+    drain(200000);
+    for (int k = 0; k < 200; k++) tick();
+    check(ack_count - acks2 == 1 && ack_cums.back() == 0x401, "max-size packet committed + ACKed");
+    check(mem.count(MR_BASE + 63) && mem.count(MR_BASE + 63 + MAXLEN - 1) &&
+          mem[MR_BASE + 63 + MAXLEN - 1] == (uint8_t)(((MAXLEN - 1) * 7 + 0x400) & 0xFF),
+          "max-size packet first/last byte placed");
+    (void)before;
+    rx.push_packet(build_write(0x401, RKEY, 0, MAXLEN + 1));  // IPv4 length can't encode it
+    drain(200000);
+    check(axil_read(CSR_EXP_PSN) == 0x401, "65476 B payload rejected (IPv4 length wraps)");
+    // large packets at offsets >= 32 KB: beat counts 1022 / 626 / 513 (bits 0-9),
+    // start address bit 15
+    struct Big { uint64_t off; int len; } bigs[] = {{0x9000, 65400}, {0x10003, 40000}, {0x8040, 32768}};
+    for (int i = 0; i < 3; i++) {
+      rx.push_packet(build_write(0x401 + i, RKEY, bigs[i].off, bigs[i].len));
+      drain(200000);
+    }
+    for (int k = 0; k < 200; k++) tick();
+    check(axil_read(CSR_EXP_PSN) == 0x404, "large packets committed");
+    check(mem.count(MR_BASE + 0x9000 + 65399) && mem.count(MR_BASE + 0x8040 + 32767),
+          "large packets' last bytes placed");
+  }
+  // ---- a release of exactly 255: PSNs 1..254 held, then 0 -------------------
+  config(MR_BASE, 0x8000, 0x600);
+  for (int i = 1; i < 255; i++) rx.push_packet(build_write(0x600 + i, RKEY, 64 * i, 1));
+  drain(400000);
+  rx.push_packet(build_write(0x600, RKEY, 0, 1));
+  drain(20000);
+  for (int k = 0; k < 200; k++) tick();
+  check(axil_read(CSR_EXP_PSN) == 0x6FF, "gap fill released 255");
+  // unaligned CSR addresses decode as unmapped: writes ignored, reads 0
+  axil_write(0x017, 0xFFFFFFFFu);
+  check(axil_read(0x016) == 0 && axil_read(0x015) == 0, "unaligned CSR read returns 0");
+  check(axil_read(CSR_MR_RKEY) == RKEY, "unaligned write did not land in MR_RKEY");
   axil_write(0xFFC, 0x5A5A5A5Au);                       // top of the CSR space: ignored
   check(axil_read(0xFFC) == 0, "unmapped read returns 0");
 

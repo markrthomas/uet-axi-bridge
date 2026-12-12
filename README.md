@@ -87,8 +87,12 @@ the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5),
 the live-status CSRs, and truncated-frame aborts.
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
-golden model, and `make coverage` emits `coverage.info` (lcov) — **97.3 % line
-coverage** via a Verilator `--coverage` C++ harness.
+golden model, and `make coverage` runs a Verilator `--coverage` C++ harness:
+**100 % of coverable line / branch / toggle points** (5100/5100), with 343
+structurally unreachable points waived in
+[`dv/verilator/coverage_waivers.txt`](dv/verilator/coverage_waivers.txt), each
+with its reason (RTL constant, formal proof or arithmetic bound). Raw: line
+84/87, branch 94/94, toggle 4922/5262. It also writes `coverage.info` (lcov).
 
 `make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's
 AXI4-Lite slave behaviour and register semantics; the PSN scoreboard's
