@@ -30,7 +30,7 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make sim` | cocotb directed bench on Icarus (`dv/cocotb`) |
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
-| `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov), 97.3 % line |
+| `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov) + `cov_report.py`: 100 % of coverable line/branch/toggle points, waivers in `dv/verilator/coverage_waivers.txt`; fails on a stale or unmatched waiver |
 | `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (whole frames + any frame) (`dv/formal/`) |
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
 | `make wave-check-all` | dump + check all 15 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
@@ -55,7 +55,8 @@ error, IPv4/SES length mismatch, live-status CSRs (`EXP_PSN`, `COMMIT_CNT`), tru
 
 Also green: `make stress` (seeded random cocotb bench vs. a Python golden
 memory + PSN-scoreboard model) and `make coverage` (Verilator `--coverage` C++
-harness in `dv/verilator/`, `coverage.info`/lcov at repo root, 97.3 % line).
+harness in `dv/verilator/`, `coverage.info`/lcov at repo root; 100 % of
+coverable points with reviewed waivers).
 
 Also green: `make formal` — unbounded proofs (k-induction) for the CSR AXI4-Lite
 slave + register semantics and the PSN-scoreboard invariants (tracker proved at
@@ -95,6 +96,12 @@ Next (see `docs/PLAN.md`): open points only (spec alignment items).
   its own `wave_build/`. The Verilator trace build is `make trace`. Sessions are
   generated: edit the signal / activity table in `dv/waves/wave_check.py`, run
   `python3 dv/waves/wave_check.py gen`, commit the `.gtkw` files with it.
+- Coverage waivers (`dv/verilator/coverage_waivers.txt`) are for points no legal
+  stimulus can reach: give the evidence (RTL constant, formal assert, bound).
+  Anything reachable gets stimulus in `sim_main.cpp` instead. The lcov "line"
+  view folds a signal's toggle bits into its declaration line and marks it hit
+  when any bit toggles, so judge coverage from `cov_report.py`'s per-point
+  numbers, not the lcov figure.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py`, and both UVM envs build headers in
   `uet_pkt_item::build` — change all of them together.

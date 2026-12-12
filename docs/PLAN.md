@@ -110,17 +110,44 @@ Done since, per `../DV_STANDARDS.md`:
 7. **Coverage** — `make coverage` (`dv/verilator/sim_main.cpp`, Verilator
    `--coverage`): a hand-rolled C++ harness replays the directed + out-of-order
    + a short random scenario and emits `coverage.info` (lcov) at the repo root.
-   Current line coverage **97.3 %** (541/556). Besides the directed / OOO /
-   random replay, the harness drives the live-status CSRs, truncated frames
-   (abort) under AW / W / B / TX / RX back-pressure, a high memory region
-   (base `0xFFFF_FFFF_FFFF_0000`) with PSN wrap-around, all-ones / all-zeros
-   junk frames, CSR full-range values and a 256-PSN window released by one gap
-   fill. The 15 lines left are structural: constant outputs (`AWBURST`, AXI-Lite
-   `BRESP`/`RRESP` always OKAY, upper `STATUS` bits), the upper bits of the
-   32-bit beat / packet counters and the 8-bit burst counters (bounded lengths
-   and bursts never reach them), and the unreachable `default:` states.
-   Mutation-checked: the scoreboard without gap release fails the window
-   release check, a CSR that never sets `TRUNC_ERR` fails the abort check.
+   Besides the directed / OOO / random replay, the harness drives the
+   live-status CSRs, truncated frames (abort) under AW / W / B / TX / RX
+   back-pressure, a high memory region (base `0xFFFF_FFFF_FFFF_0000`) with PSN
+   wrap-around, all-ones / all-zeros junk frames, CSR full-range values and
+   unaligned addresses, every BRESP value, the largest legal packet (65475 B
+   at lane 63 = 1025 beats; one byte more is rejected), large packets above
+   32 KB, and PSN-window releases of 255 and 256.
+
+   **Coverage is judged per point** (`dv/verilator/cov_report.py`), not by the
+   lcov line figure: the lcov view folds a signal's toggle bits into its
+   declaration line and calls it hit when any bit toggles. Result: **100 % of
+   coverable points** — line 84/84, branch 94/94, toggle 4922/4922 — with 343
+   points waived by 36 entries in `dv/verilator/coverage_waivers.txt`. Each
+   waiver was checked before it was written and states its evidence:
+   - constant protocol fields (AWBURST INCR, AWSIZE 64 B, AXI-Lite B/RRESP
+     OKAY, reserved STATUS[31:4]) — RTL ties them off;
+   - 64-byte alignment zeros (`alignbase` / `g_byte` / `burst_start_addr`
+     [5:0]);
+   - SACK / bitmap bit 0 — proved by the tracker's in-RTL `assert (!bitmap[0])`;
+   - burst counters bit 7 — a burst is at most 64 beats;
+   - length-derived bits above the IPv4 total-length bound (`len_q` [31:16],
+     beat counters [31:11], `g_byte` / `end_pos` [63:17]) — the largest legal
+     packet is driven and toggles up to exactly these bounds;
+   - frame byte counter [32:17] (33 bits so it cannot wrap);
+   - CSR packet counters [31:9] (need > 511 packets between soft resets);
+   - the three FSM `default:` arms — formal proves `state <= S_DONE` /
+     `state <= S_ABORT`, and the framer's 1-bit state is fully decoded.
+   `cov_report.py` fails `make coverage` when a waiver matches no point or a
+   waived point is hit (stale waiver), so waivers can't silently outlive the
+   reason for them. Mutation-checked: the scoreboard without gap release fails
+   the window release check, a CSR that never sets `TRUNC_ERR` fails the abort
+   check.
+
+   Note (RTL, open): the DMA's 32-bit beat counters and 8-bit burst counters are
+   wider than the parser's length bound needs (11 and 7 bits). Synthesis cannot
+   see the bound across the module boundary, so narrowing them would save about
+   60 flops and narrower adders and comparators; it needs a DMA input
+   assumption plus a parser-side property, and is the owner's call.
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
    k-induction (unbounded proof) and cover for four blocks.

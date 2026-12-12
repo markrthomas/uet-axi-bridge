@@ -32,7 +32,7 @@ help:
 	@echo "  lint       Verilator --lint-only -Wall on rtl/"
 	@echo "  sim        cocotb directed bench on Icarus (CSR + RX parser)"
 	@echo "  regress    lint + sim  — the fast CI gate"
-	@echo "  coverage   Verilator --coverage C++ harness -> coverage.info (lcov)"
+	@echo "  coverage   Verilator --coverage C++ harness -> coverage.info (lcov) + per-point report with waivers"
 	@echo "  formal     BMC + k-induction + cover: CSR, PSN scoreboard, DMA, RX parser"
 	@echo "  stress     randomized cocotb bench vs. a Python golden model"
 	@echo "  uvm        UVM env on Verilator >= 5.030 + uvm-core (dv/uvm/verilator; SEEDS=, NPKT=)"
@@ -66,7 +66,8 @@ coverage:
 	  $(MAKE) -C dv/verilator run && \
 	  verilator_coverage --write-info coverage.info dv/verilator/coverage.dat >/dev/null && \
 	  echo "[COVERAGE] coverage.info written (lcov)"; \
-	  awk -F, '/^DA:/{t++; if($$2+0>0)h++} END{if(t)printf "[COVERAGE] line coverage: %d/%d = %.1f%% (aspirational floor %s%%)\n",h,t,100*h/t,"$(COV_FLOOR)"}' coverage.info; \
+	  awk -F, '/^DA:/{t++; if($$2+0>0)h++} END{if(t)printf "[COVERAGE] line coverage: %d/%d = %.1f%% (lcov view, aspirational floor %s%%)\n",h,t,100*h/t,"$(COV_FLOOR)"}' coverage.info && \
+	  python3 dv/verilator/cov_report.py dv/verilator/coverage.dat dv/verilator/coverage_waivers.txt rtl; \
 	else \
 	  echo "[COVERAGE] n/a: $(VERILATOR) not found; install Verilator to run coverage"; \
 	fi

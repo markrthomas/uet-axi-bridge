@@ -1,0 +1,61 @@
+# Coverage waivers for `make coverage` (dv/verilator/cov_report.py applies them).
+#
+# Every entry was checked before it was written: the reason says why the point
+# can never be hit by a legal stimulus, and names the evidence (RTL constant,
+# formal proof, or the arithmetic bound). Anything reachable gets stimulus in
+# sim_main.cpp instead of a waiver.
+#
+# cov_report.py fails if a waiver matches no coverage point, or if a waived
+# point is hit (the waiver is stale: delete it). Unwaived misses are listed.
+#
+# kind   | file              | target (signal for toggle, source text for line) | bits | reason
+# ---------------------------------------------------------------------------------------------
+# -- constant protocol fields (RTL ties them off)
+toggle   | uet_axi_dma_wr.sv | m_axi_awburst | 1   | tied to INCR (2'b01): assign m_axi_awburst = AXBURST_INCR
+toggle   | uet_axi_bridge.sv | m_axi_awburst | 1   | port of the tied-off DMA output above
+toggle   | uet_axi_dma_wr.sv | m_axi_awsize  | 0   | fixed 64-byte beats (3'b110): bit 0 is always 0
+toggle   | uet_axi_bridge.sv | m_axi_awsize  | 0   | port of the fixed DMA output above
+toggle   | uet_csr.sv        | s_axil_bresp  | 1:0 | always OKAY: every assignment is 2'b00
+toggle   | uet_axi_bridge.sv | s_axil_bresp  | 1:0 | port of the always-OKAY CSR output above
+toggle   | uet_csr.sv        | s_axil_rresp  | 1:0 | always OKAY: every assignment is 2'b00
+toggle   | uet_axi_bridge.sv | s_axil_rresp  | 1:0 | port of the always-OKAY CSR output above
+toggle   | uet_csr.sv        | status_word   | 31:4 | reserved STATUS bits: assign status_word = {28'd0, ...}
+# -- 64-byte alignment (low six address bits are zero by construction)
+toggle   | uet_axi_dma_wr.sv | alignbase        | 5:0 | {s_desc.addr[ADDR_W-1:6], 6'b0}
+toggle   | uet_axi_dma_wr.sv | g_byte           | 5:0 | {26'd0, g, 6'b0}
+toggle   | uet_axi_dma_wr.sv | burst_start_addr | 5:0 | alignbase + g_byte, both 64-byte aligned
+# -- PSN scoreboard bit 0 = base_psn itself, which is always still missing
+toggle   | uet_pds_tracker.sv | bitmap   | 0 | proved: in-RTL formal assert (!bitmap[0]) (make formal, uet_pds_tracker)
+toggle   | uet_pds_tracker.sv | ack_sack | 0 | proved: assert (ack_sack == bitmap) and (!bitmap[0])
+toggle   | uet_axi_bridge.sv  | ack_sack | 0 | tracker ack_sack[0], always 0 (above)
+toggle   | uet_tx_framer.sv   | ack_sack | 0 | tracker ack_sack[0], always 0 (above)
+toggle   | uet_tx_framer.sv   | sack_q   | 0 | registered copy of ack_sack[0]
+toggle   | uet_tx_framer.sv   | send_sack | 0 | sack_q[0] or ack_sack[0], both always 0
+# -- burst counters: a burst is at most 64 beats (4 KB / 64 B), so bit 7 never sets
+toggle   | uet_axi_dma_wr.sv | burst_rem   | 7 | <= burst_beats <= 64
+toggle   | uet_axi_dma_wr.sv | burst_beats | 7 | min(beats_to_4k, beats_left) <= 64
+toggle   | uet_axi_dma_wr.sv | beats_to_4k | 7 | 8'd64 - off4k6 <= 64
+toggle   | uet_axi_dma_wr.sv | beats_left  | 7 | clamped to 64
+# -- lengths are bounded by the parser's IPv4 total-length check: 60 + len == ip_totlen
+#    (16 bits), so len <= 65475 and a packet is <= 1025 beats (lane 63). The largest
+#    legal packet is driven (sim_main.cpp "largest legal packet") and toggles up to
+#    these bounds; one byte more is rejected.
+toggle   | uet_axi_dma_wr.sv | len_q       | 31:16 | len <= 65475 < 2^16
+toggle   | uet_axi_dma_wr.sv | total_beats | 31:11 | <= 1025 beats
+toggle   | uet_axi_dma_wr.sv | pl_beats    | 31:11 | <= 1024 beats
+toggle   | uet_axi_dma_wr.sv | g           | 31:11 | beat index <= total_beats <= 1025
+toggle   | uet_axi_dma_wr.sv | beats_rem   | 31:11 | total_beats - g, only used while g < total_beats
+toggle   | uet_axi_dma_wr.sv | g_byte      | 63:17 | 64 * g <= 65600 < 2^17
+toggle   | uet_axi_dma_wr.sv | end_pos     | 63:17 | lane_start + len <= 65538 < 2^17
+# -- frame byte counter is 33 bits so it cannot wrap; frames stay far below 2^17 B
+#    (largest UET frame here is 74 + 65475 = 65549 B)
+toggle   | uet_rx_parser.sv  | fbytes      | 32:17 | frame bytes < 2^17 for any MAC frame (jumbo 9.6 KB, max UET 65549 B)
+toggle   | uet_rx_parser.sv  | fbytes_now  | 32:17 | as fbytes
+# -- 32-bit software counters: the upper bits need 2^9 .. 2^31 packets between resets
+toggle   | uet_csr.sv        | rx_pkt_cnt  | 31:9 | needs > 511 packets between soft resets; width is the CSR map's
+toggle   | uet_csr.sv        | commit_cnt  | 31:9 | as rx_pkt_cnt
+# -- FSM safety defaults: every state is enumerated, and formal proves the state
+#    register never leaves the legal set
+line     | uet_axi_dma_wr.sv | default: state <= S_IDLE; | - | proved: assert (state <= S_DONE) (dv/formal/uet_axi_dma_wr_props.svh)
+line     | uet_rx_parser.sv  | default: state <= S_IDLE; | - | proved: assert (state <= S_ABORT) (dv/formal/uet_rx_parser_props.svh)
+line     | uet_tx_framer.sv  | default: state <= S_IDLE; | - | 1-bit state, both encodings (S_IDLE, S_SEND) are case items
