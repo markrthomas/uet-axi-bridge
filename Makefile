@@ -45,6 +45,8 @@ help:
 	@echo "             (<t>: $(WAVE_TESTS))"
 	@echo "  wave-check-all  dump + check every session (no GUI; part of ci)"
 	@echo "  trace      Verilator harness with an FST trace -> dv/verilator/trace.fst"
+	@echo "  metrics    dv-swarm-kit: run+time the gate, parse artifacts -> metrics/metrics.db"
+	@echo "  dashboard  render metrics/metrics.db -> metrics/dashboard.html (not on the gate)"
 	@echo "  clean      remove build artifacts"
 
 lint:
@@ -127,6 +129,13 @@ uvm-vcs-vlt:
 ci: regress coverage formal wave-check-all uvm uvm-vcs uvm-vcs-vlt
 	@echo "ci: OK"
 
+# ---- metrics & dashboard ---------------------------------------------------
+# dv-swarm-kit collector + dashboard (markrthomas/dv-swarm-kit). `make metrics`
+# runs + times METRICS_FLOWS (see .claude/swarm.env), parses the real artifacts
+# into metrics/metrics.db; `make dashboard` renders metrics/dashboard.html.
+# Repo specifics live in metrics/metrics.json. Metrics are NEVER on the gate:
+# metrics / dashboard are not prerequisites of regress / ci.
+
 clean:
 	$(MAKE) -C dv/cocotb clean
 	$(MAKE) -C dv/verilator clean
@@ -136,3 +145,6 @@ clean:
 	rm -rf obj_dir coverage.info coverage.dat
 	find . -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "clean: OK"
+
+# shared DV metrics targets: metrics dashboard rr-metrics railway-import (markrthomas/dv-swarm-kit)
+include metrics/metrics.mk

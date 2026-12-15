@@ -47,7 +47,15 @@ make uvm        # UVM env on Verilator >= 5.030 + uvm-core (dv/uvm/verilator)
 make uvm-vcs    # single-file UVM env for Synopsys VCS (dv/uvm/vcs)
 make uvm-vcs-vlt  # that same file run on Verilator + uvm-core
 make ci         # regress + coverage + formal + wave-check-all + the UVM targets
+make metrics    # dv-swarm-kit: run+time the gate, parse artifacts -> metrics/metrics.db
+make dashboard  # render metrics/metrics.db -> metrics/dashboard.html (self-contained)
 ```
+
+`make metrics` / `make dashboard` (shared [`dv-swarm-kit`](https://github.com/markrthomas/dv-swarm-kit)
+collector) are reporting only — **never on the gate**. They time the flows in
+`.claude/swarm.env` (`regress coverage formal`), parse the real artifacts (lcov
+line %, cocotb pass count, RTL/lint/synthesis, AI code-line economics) into
+`metrics/metrics.db`, and render a self-contained `metrics/dashboard.html`.
 
 **UVM:** two benches, [`dv/uvm/README.md`](dv/uvm/README.md). `dv/uvm/verilator`
 runs on Verilator `--timing` with Accellera uvm-core; `dv/uvm/vcs/uet_uvm_tb.sv`
