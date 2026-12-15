@@ -1,0 +1,64 @@
+{
+  "title": "uet-axi-bridge",
+  "title_html": "UET RUD RDMA-Write &rarr; AXI4-MM bridge",
+  "headline_coverage": "line:coverage.info",
+  "rtl": {
+    "dir": "rtl",
+    "top": "uet_axi_bridge",
+    "files": [
+      "rtl/uet_pkg.sv",
+      "rtl/uet_csr.sv",
+      "rtl/uet_rx_parser.sv",
+      "rtl/uet_axi_dma_wr.sv",
+      "rtl/uet_pds_tracker.sv",
+      "rtl/uet_tx_framer.sv",
+      "rtl/uet_axi_bridge.sv"
+    ]
+  },
+  "per_module": true,
+  "auto": {
+    "design": true,
+    "formal": false,
+    "junit": false,
+    "lcov": true,
+    "resource": true,
+    "lint": true,
+    "ai": true,
+    "code_lines": true
+  },
+  "lcov_globs": [
+    "coverage.info"
+  ],
+  "kpis": [
+    ["coverage", "line:coverage.info"],
+    ["test", "cocotb_tests_passing"]
+  ],
+  "banners": [
+    {
+      "flow": "regress",
+      "category": "test",
+      "name": "cocotb_tests_passing",
+      "unit": "tests",
+      "match": "last",
+      "regex": "check_results: (?P<value>\\d+)/\\d+ passed"
+    },
+    {
+      "flow": "coverage",
+      "category": "coverage",
+      "name": "line_coverage_pct",
+      "unit": "%",
+      "match": "last",
+      "regex": "line coverage: \\d+/\\d+ = (?P<value>[\\d.]+)%"
+    }
+  ],
+  "gaps": [
+    {
+      "category": "formal",
+      "name": "sby_tasks",
+      "detail": "formal is yosys-smtbmc driven (dv/formal/Makefile), not SymbiYosys .sby; no per-task artifacts for the kit to parse. The formal flow's PASS/FAIL + wall time are still measured."
+    }
+  ],
+  "sections": [
+    ["test", "Directed + stress checks"]
+  ]
+}

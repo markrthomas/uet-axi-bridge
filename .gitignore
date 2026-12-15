@@ -247,3 +247,8 @@ dv/uvm/vcs/ucli.key
 dv/uvm/vcs/vc_hdrs.h
 dv/uvm/vcs/cov.vdb/
 dv/uvm/vcs/cov_report/
+
+# dv-swarm-kit metrics: transient captures + pycache (metrics.db + dashboard.html ARE committed)
+metrics/_capture/
+metrics/__pycache__/
+docker/last-run-metrics.json

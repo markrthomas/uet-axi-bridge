@@ -20,6 +20,7 @@ dv/waves/   WAVES=1 dump module, per-test GTKWave sessions, wave_check.py
 dv/verilator/ Verilator coverage harness (sim_main.cpp); `trace` = FST build
 dv/uvm/     verilator/ UVM env (Verilator --timing + uvm-core); vcs/ one-file UVM env for VCS
 docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
+metrics/    dv-swarm-kit collector + dashboard (metrics.json repo-owned; metrics.db + dashboard.html committed)
 ```
 
 ## Standard targets (run from repo root)
@@ -39,6 +40,7 @@ docs/       register_map.md (CSR + header layout), PLAN.md (build/verify plan)
 | `make uvm-vcs` | single-file UVM env `dv/uvm/vcs/uet_uvm_tb.sv` on Synopsys VCS (`COV=1` for `-cm` + urg); `n/a` without `vcs` |
 | `make uvm-vcs-vlt` | that same file on Verilator + uvm-core (portability check) |
 | `make ci` | `regress` + `coverage` + `formal` + `wave-check-all` + `uvm` + `uvm-vcs` + `uvm-vcs-vlt` |
+| `make metrics` / `make dashboard` | shared `dv-swarm-kit` collector: run+time `METRICS_FLOWS` (`.claude/swarm.env` = `regress coverage formal`), parse the real artifacts → `metrics/metrics.db`, render `metrics/dashboard.html`. **Reporting only — never on the gate.** Repo specifics in `metrics/metrics.json` |
 | `make clean` | remove build artifacts |
 
 ## Status (v1 datapath complete)
