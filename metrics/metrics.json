@@ -1,7 +1,7 @@
 {
   "title": "uet-axi-bridge",
   "title_html": "UET RUD RDMA-Write &rarr; AXI4-MM bridge",
-  "headline_coverage": "line:coverage.info",
+  "headline_coverage": "coverable_points_pct",
   "rtl": {
     "dir": "rtl",
     "top": "uet_axi_bridge",
@@ -30,7 +30,7 @@
     "coverage.info"
   ],
   "kpis": [
-    ["coverage", "line:coverage.info"],
+    ["coverage", "coverable_points_pct"],
     ["test", "cocotb_tests_passing"]
   ],
   "banners": [
@@ -45,10 +45,10 @@
     {
       "flow": "coverage",
       "category": "coverage",
-      "name": "line_coverage_pct",
+      "name": "coverable_points_pct",
       "unit": "%",
       "match": "last",
-      "regex": "line coverage: \\d+/\\d+ = (?P<value>[\\d.]+)%"
+      "regex": "^\\[COVERAGE\\] all\\s*:\\s*\\d+/\\d+ = (?P<value>[\\d.]+)% of coverable points"
     }
   ],
   "gaps": [
