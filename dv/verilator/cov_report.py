@@ -56,12 +56,19 @@ def load_waivers(path):
 
 def waiver_for(pt, waivers, src):
     kind, fname, lineno, comment = pt
+    # Toggle point name is "<sig>" or "<sig>[<bit>]", optionally with a Verilator
+    # direction tail ("...:0->1" / ":1->0") — emitted by 5.050-from-source but not
+    # by the apt build. Match the leading identifier + bit and ignore the rest, so
+    # the waiver resolves the same under either Verilator.
+    sig = bit = None
+    if kind == "toggle":
+        m = re.match(r"(\w+)(?:\[(\d+)\])?", comment)
+        if m:
+            sig, bit = m.group(1), int(m.group(2)) if m.group(2) else 0
     for w in waivers:
         if w["file"] != fname:
             continue
-        if w["kind"] == "toggle" and kind == "toggle":
-            m = re.fullmatch(r"(.*?)(?:\[(\d+)\])?", comment)
-            sig, bit = m.group(1), int(m.group(2)) if m.group(2) else 0
+        if w["kind"] == "toggle" and kind == "toggle" and sig is not None:
             if sig == w["target"] and w["lo"] <= bit <= w["hi"]:
                 return w
         elif w["kind"] == "line" and kind in ("line", "branch"):
