@@ -53,9 +53,10 @@ make dashboard  # render metrics/metrics.db -> metrics/dashboard.html (self-cont
 
 `make metrics` / `make dashboard` (shared [`dv-swarm-kit`](https://github.com/markrthomas/dv-swarm-kit)
 collector) are reporting only — **never on the gate**. They time the flows in
-`.claude/swarm.env` (`regress coverage formal`), parse the real artifacts (lcov
-line %, cocotb pass count, RTL/lint/synthesis, AI code-line economics) into
-`metrics/metrics.db`, and render a self-contained `metrics/dashboard.html`.
+`.claude/swarm.env` (`regress coverage formal`), parse the real artifacts
+(coverage as `cov_report.py`'s % of coverable points — the headline — plus the
+lcov line view, cocotb pass count, RTL/lint/synthesis, AI code-line economics)
+into `metrics/metrics.db`, and render a self-contained `metrics/dashboard.html`.
 
 **UVM:** two benches, [`dv/uvm/README.md`](dv/uvm/README.md). `dv/uvm/verilator`
 runs on Verilator `--timing` with Accellera uvm-core; `dv/uvm/vcs/uet_uvm_tb.sv`
