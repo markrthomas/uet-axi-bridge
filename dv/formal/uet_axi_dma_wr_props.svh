@@ -188,6 +188,16 @@
       assert (lane_start == addr_q[5:0] && alignbase == {addr_q[63:6], 6'd0});
       assert (total_beats == f_tot && pl_beats == f_plt);
       assert (f_wbeats == g && g <= total_beats);
+      // counter widths: the high bits never set, so the beat registers are
+      // wider than any legal transfer needs. A legal length is <= 65475 B
+      // (16-bit IPv4 total length - 60), so total_beats/pl_beats/g <= 1025 and
+      // fit in 11 bits; beats_rem (= total_beats - g, read only while
+      // g <= total_beats) too. Proves the matching coverage waivers and retires
+      // the "total_beats wraps near 4 GiB" edge: it cannot, for a legal input.
+      assert (total_beats[31:11] == 21'd0);
+      assert (pl_beats[31:11]    == 21'd0);
+      assert (g[31:11]           == 21'd0);
+      assert (beats_rem[31:11]   == 21'd0);
       assert (f_plbeats + f_zf == ((g < pl_beats) ? g : pl_beats));
       if (f_zf != 32'd0) assert (abort_q);
       // f_next already points past an open burst
@@ -209,6 +219,13 @@
     end
     if (state == S_DONE) assert (f_d_len == 32'd0 || g == total_beats || abort_q);
     if (state == S_B && g >= total_beats) assert (g == total_beats);
+    // burst-size counters: a burst is at most 64 beats (4 KB / 64 B), so bit 7
+    // never sets (these hold in every state, idle included). Proves the four
+    // bit-7 toggle waivers for burst_rem / burst_beats / beats_to_4k / beats_left.
+    assert (burst_rem[7]   == 1'b0);
+    assert (beats_to_4k[7] == 1'b0);
+    assert (beats_left[7]  == 1'b0);
+    assert (burst_beats[7] == 1'b0);
   end
 
   // ---- reachability ----------------------------------------------------------
