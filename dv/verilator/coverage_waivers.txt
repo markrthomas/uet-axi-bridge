@@ -31,20 +31,25 @@ toggle   | uet_axi_bridge.sv  | ack_sack | 0 | tracker ack_sack[0], always 0 (ab
 toggle   | uet_tx_framer.sv   | ack_sack | 0 | tracker ack_sack[0], always 0 (above)
 toggle   | uet_tx_framer.sv   | sack_q   | 0 | registered copy of ack_sack[0]
 toggle   | uet_tx_framer.sv   | send_sack | 0 | sack_q[0] or ack_sack[0], both always 0
-# -- burst counters: a burst is at most 64 beats (4 KB / 64 B), so bit 7 never sets
-toggle   | uet_axi_dma_wr.sv | burst_rem   | 7 | <= burst_beats <= 64
-toggle   | uet_axi_dma_wr.sv | burst_beats | 7 | min(beats_to_4k, beats_left) <= 64
-toggle   | uet_axi_dma_wr.sv | beats_to_4k | 7 | 8'd64 - off4k6 <= 64
-toggle   | uet_axi_dma_wr.sv | beats_left  | 7 | clamped to 64
-# -- lengths are bounded by the parser's IPv4 total-length check: 60 + len == ip_totlen
-#    (16 bits), so len <= 65475 and a packet is <= 1025 beats (lane 63). The largest
-#    legal packet is driven (sim_main.cpp "largest legal packet") and toggles up to
-#    these bounds; one byte more is rejected.
+# -- burst counters: a burst is at most 64 beats (4 KB / 64 B), so bit 7 never
+#    sets. Formally proven: uet_axi_dma_wr_props.svh asserts <sig>[7] == 0.
+toggle   | uet_axi_dma_wr.sv | burst_rem   | 7 | <= burst_beats <= 64; formal: burst_rem[7]==0
+toggle   | uet_axi_dma_wr.sv | burst_beats | 7 | min(beats_to_4k, beats_left) <= 64; formal: burst_beats[7]==0
+toggle   | uet_axi_dma_wr.sv | beats_to_4k | 7 | 8'd64 - off4k6 <= 64; formal: beats_to_4k[7]==0
+toggle   | uet_axi_dma_wr.sv | beats_left  | 7 | clamped to 64; formal: beats_left[7]==0
+# -- beat counters: a legal length is <= 65475 B (parser's IPv4 total-length check,
+#    60 + len == ip_totlen, 16 bits), so a packet is <= 1025 beats and the counters
+#    fit in 11 bits. Formally proven across the whole legal range (FV_DMA_MAXLEN =
+#    65475): uet_axi_dma_wr_props.svh asserts <sig>[31:11] == 0. This also retires
+#    the "total_beats wraps near 4 GiB" edge -- it cannot, for a legal descriptor.
+toggle   | uet_axi_dma_wr.sv | total_beats | 31:11 | <= 1025 beats; formal: total_beats[31:11]==0
+toggle   | uet_axi_dma_wr.sv | pl_beats    | 31:11 | <= 1024 beats; formal: pl_beats[31:11]==0
+toggle   | uet_axi_dma_wr.sv | g           | 31:11 | beat index <= total_beats <= 1025; formal: g[31:11]==0
+toggle   | uet_axi_dma_wr.sv | beats_rem   | 31:11 | total_beats - g, read only while g <= total_beats; formal: beats_rem[31:11]==0
+# -- length-derived spans: bounded by the same 16-bit IPv4 length. The largest
+#    legal packet is driven (sim_main.cpp "largest legal packet") and toggles up
+#    to these bounds; one byte more is rejected.
 toggle   | uet_axi_dma_wr.sv | len_q       | 31:16 | len <= 65475 < 2^16
-toggle   | uet_axi_dma_wr.sv | total_beats | 31:11 | <= 1025 beats
-toggle   | uet_axi_dma_wr.sv | pl_beats    | 31:11 | <= 1024 beats
-toggle   | uet_axi_dma_wr.sv | g           | 31:11 | beat index <= total_beats <= 1025
-toggle   | uet_axi_dma_wr.sv | beats_rem   | 31:11 | total_beats - g, only used while g < total_beats
 toggle   | uet_axi_dma_wr.sv | g_byte      | 63:17 | 64 * g <= 65600 < 2^17
 toggle   | uet_axi_dma_wr.sv | end_pos     | 63:17 | lane_start + len <= 65538 < 2^17
 # -- frame byte counter is 33 bits so it cannot wrap; frames stay far below 2^17 B

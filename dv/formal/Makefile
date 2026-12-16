@@ -47,8 +47,10 @@ JOBS    := uet_csr uet_pds_tracker uet_axi_dma_wr uet_axi_dma_wr_data uet_rx_par
 # A job proves module MOD_<job> (default: the job name) with harness
 # fv_<MOD>.sv; DEFS_<job> adds read_verilog defines, CHPARAM_<job> a chparam.
 MOD_uet_axi_dma_wr_data    := uet_axi_dma_wr
-# DMA longest descriptor: 9000 B (jumbo) for control; data job stays at 256 B
-DEFS_uet_axi_dma_wr        := -D FV_DMA_MAXLEN=9000
+# DMA longest descriptor: the largest legal payload, 65475 B (16-bit IPv4 total
+# length - 60), for control, so the counter-width deadness asserts hold across
+# the whole legal input range; data job stays at 256 B (free payload values).
+DEFS_uet_axi_dma_wr        := -D FV_DMA_MAXLEN=65475
 DEFS_uet_axi_dma_wr_data   := -D FV_DMA_DATA -D FV_DMA_MAXLEN=256
 mod = $(or $(MOD_$(1)),$(1))
 # z3 in incremental mode drops to its slow general core on the DMA models;

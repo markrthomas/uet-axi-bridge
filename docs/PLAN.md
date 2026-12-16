@@ -129,10 +129,12 @@ Done since, per `../DV_STANDARDS.md`:
    - 64-byte alignment zeros (`alignbase` / `g_byte` / `burst_start_addr`
      [5:0]);
    - SACK / bitmap bit 0 — proved by the tracker's in-RTL `assert (!bitmap[0])`;
-   - burst counters bit 7 — a burst is at most 64 beats;
+   - burst counters bit 7 — a burst is at most 64 beats (**formally proven
+     dead**, see the note below);
    - length-derived bits above the IPv4 total-length bound (`len_q` [31:16],
-     beat counters [31:11], `g_byte` / `end_pos` [63:17]) — the largest legal
-     packet is driven and toggles up to exactly these bounds;
+     DMA beat counters [31:11], `g_byte` / `end_pos` [63:17]) — the largest
+     legal packet is driven and toggles up to exactly these bounds; the beat
+     counters ([31:11]) are additionally **formally proven dead** (the note);
    - frame byte counter [32:17] (33 bits so it cannot wrap);
    - CSR packet counters [31:9] (need > 511 packets between soft resets);
    - the three FSM `default:` arms — formal proves `state <= S_DONE` /
@@ -143,11 +145,17 @@ Done since, per `../DV_STANDARDS.md`:
    the window release check, a CSR that never sets `TRUNC_ERR` fails the abort
    check.
 
-   Note (RTL, open): the DMA's 32-bit beat counters and 8-bit burst counters are
-   wider than the parser's length bound needs (11 and 7 bits). Synthesis cannot
-   see the bound across the module boundary, so narrowing them would save about
-   60 flops and narrower adders and comparators; it needs a DMA input
-   assumption plus a parser-side property, and is the owner's call.
+   Note (RTL): the DMA's 32-bit beat counters (`total_beats` / `pl_beats` / `g` /
+   `beats_rem`) and 8-bit burst counters (`burst_rem` / `burst_beats` /
+   `beats_to_4k` / `beats_left`) are wider than the parser's length bound needs
+   (11 and 7 bits). Rather than narrow them (zero gain on this DV model, and it
+   would mean editing the verified formal spec), the unused high bits are
+   **formally proven dead**: `uet_axi_dma_wr_props.svh` asserts the beat
+   counters' [31:11] and the burst counters' [7] are always 0, proved unbounded
+   across the whole legal input range (the control job now runs at
+   `FV_DMA_MAXLEN = 65475`, the largest legal payload). This turns the matching
+   coverage waivers into machine-checked invariants and retires the wrap edge
+   below.
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
    k-induction (unbounded proof) and cover for four blocks.
@@ -171,7 +179,8 @@ Done since, per `../DV_STANDARDS.md`:
      (`include`d by the RTL under `ifdef FORMAL`, since Yosys 0.33 has no
      hierarchical references); environment in `fv_uet_axi_dma_wr.sv` (AXI4
      slave with free AWREADY/WREADY back-pressure and B only after WLAST,
-     AXI4-Stream payload source, descriptor only while idle, length ≤ 9000 B).
+     AXI4-Stream payload source, descriptor only while idle, length ≤ 65475 B
+     — the largest legal payload — for the control job, ≤ 256 B for the data job).
      Two jobs:
      - *control* (payload pinned to 0 — it never steers control): AW/W held
        stable until accepted; AWSIZE 64 B / INCR, AWLEN ≤ 63; no burst
@@ -270,9 +279,12 @@ Done since, per `../DV_STANDARDS.md`:
     zero-fill beats), and the DMA formal job now leaves TDATA free while TVALID
     is low so the W-stability proof covers it (it fails on the old RTL).
 
-Known edge: the DMA's 32-bit
-`total_beats` would wrap for a length within ~127 B of 4 GiB (descriptors are
-bounded by `MR_LEN`; the proof assumes ≤ 9000 B).
+Resolved edge: the DMA's 32-bit `total_beats` is far wider than any legal
+transfer, so in the abstract it could wrap near 4 GiB. That cannot happen for a
+legal descriptor: a legal payload is ≤ 65475 B (16-bit IPv4 total length − 60),
+i.e. ≤ 1025 beats, and the formal proof now asserts `total_beats[31:11] == 0`
+unbounded across that whole range (§7 note). The parser enforces the bound on
+the wire; the DMA proves it never uses the excess bits.
 
 ## 5. Open points
 
