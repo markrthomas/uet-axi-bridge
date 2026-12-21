@@ -126,11 +126,11 @@ TOP.uet_axi_bridge.u_dma.state[2:0]
 @22
 TOP.uet_axi_bridge.u_dma.lane_start[5:0]
 @22
-TOP.uet_axi_bridge.u_dma.total_beats[31:0]
+TOP.uet_axi_bridge.u_dma.total_beats[10:0]
 @22
-TOP.uet_axi_bridge.u_dma.g[31:0]
+TOP.uet_axi_bridge.u_dma.g[10:0]
 @22
-TOP.uet_axi_bridge.u_dma.burst_rem[7:0]
+TOP.uet_axi_bridge.u_dma.burst_rem[6:0]
 @28
 TOP.uet_axi_bridge.u_dma.abort_q
 @28

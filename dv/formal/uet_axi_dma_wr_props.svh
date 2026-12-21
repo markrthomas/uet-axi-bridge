@@ -160,7 +160,7 @@
     end
 `ifdef FV_DMA_DATA
     // exact strobes: lane j of the span is written iff addr <= base+j < addr+len
-    if (m_axi_wvalid && g == (f_j >> 6) && f_j < {total_beats[25:0], 6'd0})
+    if (m_axi_wvalid && {21'd0, g} == (f_j >> 6) && f_j < {15'd0, total_beats, 6'd0})
       assert (m_axi_wstrb[f_j[5:0]] == f_j_in);
     // byte placement: every strobed lane carries its payload byte
     if (m_axi_wvalid && m_axi_wstrb[f_k])
@@ -186,22 +186,17 @@
       assert (len_q <= `FV_DMA_MAXLEN && addr_q[63:62] == 2'b00);  // from the env
       assert (addr_q == f_d_addr && len_q == f_d_len && psn_q == f_d_psn);
       assert (lane_start == addr_q[5:0] && alignbase == {addr_q[63:6], 6'd0});
-      assert (total_beats == f_tot && pl_beats == f_plt);
-      assert (f_wbeats == g && g <= total_beats);
-      // counter widths: the high bits never set, so the beat registers are
-      // wider than any legal transfer needs. A legal length is <= 65475 B
-      // (16-bit IPv4 total length - 60), so total_beats/pl_beats/g <= 1025 and
-      // fit in 11 bits; beats_rem (= total_beats - g, read only while
-      // g <= total_beats) too. Proves the matching coverage waivers and retires
-      // the "total_beats wraps near 4 GiB" edge: it cannot, for a legal input.
-      assert (total_beats[31:11] == 21'd0);
-      assert (pl_beats[31:11]    == 21'd0);
-      assert (g[31:11]           == 21'd0);
-      assert (beats_rem[31:11]   == 21'd0);
+      // counter widths: the 11-bit beat counters equal the 32-bit reference
+      // counts (f_tot / f_plt from the full descriptor length), so they never
+      // truncate for any length the contract allows (<= MAX_PAYLOAD = 65475:
+      // at most 1025 beats). The control job runs at FV_DMA_MAXLEN = 65475.
+      assert ({21'd0, total_beats} == f_tot && {21'd0, pl_beats} == f_plt);
+      assert (f_wbeats == {21'd0, g} && g <= total_beats);
+      assert (total_beats <= 11'd1025 && pl_beats <= 11'd1024);
       assert (f_plbeats + f_zf == ((g < pl_beats) ? g : pl_beats));
       if (f_zf != 32'd0) assert (abort_q);
       // f_next already points past an open burst
-      assert (f_next == alignbase + {26'd0, (state == S_W) ? g + {24'd0, burst_rem} : g, 6'd0});
+      assert (f_next == alignbase + {47'd0, (state == S_W) ? g + {4'd0, burst_rem} : g, 6'd0});
 `ifdef FV_DMA_DATA
       assert (plp == f_prev);          // carry register = last payload beat
       assert (!abort_q);               // the data job's environment never aborts
@@ -213,19 +208,18 @@
       assert (len_q != 32'd0);                         // len 0 goes straight to DONE
     if (state == S_AW) assert (g < total_beats);
     if (state == S_W) begin
-      assert (burst_rem != 8'd0 && burst_rem <= 8'd64);
-      assert ({24'd0, f_wcnt} + {24'd0, burst_rem} == {24'd0, f_awlen_q} + 32'd1);
-      assert (g + {24'd0, burst_rem} <= total_beats);
+      assert (burst_rem != 7'd0 && burst_rem <= 7'd64);
+      assert ({24'd0, f_wcnt} + {25'd0, burst_rem} == {24'd0, f_awlen_q} + 32'd1);
+      assert ({21'd0, g} + {25'd0, burst_rem} <= {21'd0, total_beats});
     end
     if (state == S_DONE) assert (f_d_len == 32'd0 || g == total_beats || abort_q);
     if (state == S_B && g >= total_beats) assert (g == total_beats);
-    // burst-size counters: a burst is at most 64 beats (4 KB / 64 B), so bit 7
-    // never sets (these hold in every state, idle included). Proves the four
-    // bit-7 toggle waivers for burst_rem / burst_beats / beats_to_4k / beats_left.
-    assert (burst_rem[7]   == 1'b0);
-    assert (beats_to_4k[7] == 1'b0);
-    assert (beats_left[7]  == 1'b0);
-    assert (burst_beats[7] == 1'b0);
+    // burst-size counters (7 bits): a burst is at most 64 beats (4 KB / 64 B)
+    // and at least one, in every state, idle included
+    assert (burst_rem <= 7'd64);
+    assert (beats_to_4k != 7'd0 && beats_to_4k <= 7'd64);
+    assert (beats_left <= 7'd64);
+    assert (burst_beats <= 7'd64);
   end
 
   // ---- reachability ----------------------------------------------------------

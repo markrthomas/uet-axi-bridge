@@ -121,20 +121,14 @@ Done since, per `../DV_STANDARDS.md`:
    **Coverage is judged per point** (`dv/verilator/cov_report.py`), not by the
    lcov line figure: the lcov view folds a signal's toggle bits into its
    declaration line and calls it hit when any bit toggles. Result: **100 % of
-   coverable points** — line 84/84, branch 94/94, toggle 4922/4922 — with 343
-   points waived by 36 entries in `dv/verilator/coverage_waivers.txt`. Each
+   coverable points** — line 84/84, branch 94/94, toggle 4909/4909 — with 145
+   points waived by 25 entries in `dv/verilator/coverage_waivers.txt`. Each
    waiver was checked before it was written and states its evidence:
    - constant protocol fields (AWBURST INCR, AWSIZE 64 B, AXI-Lite B/RRESP
      OKAY, reserved STATUS[31:4]) — RTL ties them off;
    - 64-byte alignment zeros (`alignbase` / `g_byte` / `burst_start_addr`
      [5:0]);
    - SACK / bitmap bit 0 — proved by the tracker's in-RTL `assert (!bitmap[0])`;
-   - burst counters bit 7 — a burst is at most 64 beats (**formally proven
-     dead**, see the note below);
-   - length-derived bits above the IPv4 total-length bound (`len_q` [31:16],
-     DMA beat counters [31:11], `g_byte` / `end_pos` [63:17]) — the largest
-     legal packet is driven and toggles up to exactly these bounds; the beat
-     counters ([31:11]) are additionally **formally proven dead** (the note);
    - frame byte counter [32:17] (33 bits so it cannot wrap);
    - CSR packet counters [31:9] (need > 511 packets between soft resets);
    - the three FSM `default:` arms — formal proves `state <= S_DONE` /
@@ -145,20 +139,24 @@ Done since, per `../DV_STANDARDS.md`:
    the window release check, a CSR that never sets `TRUNC_ERR` fails the abort
    check.
 
-   Note (RTL): the DMA's 32-bit beat counters (`total_beats` / `pl_beats` / `g` /
-   `beats_rem`) and 8-bit burst counters (`burst_rem` / `burst_beats` /
-   `beats_to_4k` / `beats_left`) are wider than the parser's length bound needs
-   (11 and 7 bits). Rather than narrow them (zero gain on this DV model, and it
-   would mean editing the verified formal spec), the unused high bits are
-   **formally proven dead**: `uet_axi_dma_wr_props.svh` asserts the beat
-   counters' [31:11] and the burst counters' [7] are always 0, proved unbounded
-   across the whole legal input range (the control job now runs at
-   `FV_DMA_MAXLEN = 65475`, the largest legal payload). This turns the matching
-   coverage waivers into machine-checked invariants and retires the wrap edge
-   below.
+   DMA counter widths (RTL, Dec 2026): the DMA's beat and burst counters are
+   sized to its contract, `s_desc.length <= MAX_PAYLOAD` (65475 B, `uet_pkg`;
+   the largest payload the parser's 16-bit IPv4 total-length check admits):
+   `len_q` 16 bits, `total_beats` / `pl_beats` / `g` / `beats_rem` 11 bits
+   (≤ 1025 beats), `burst_rem` / `burst_beats` / `beats_to_4k` / `beats_left`
+   7 bits (≤ 64), `end_pos` / `g_byte` 17 bits (were 32 / 8 / 64 bits). The
+   contract is closed on both sides by formal: the parser proves every
+   descriptor's length is ≤ `MAX_PAYLOAD` with the length unconstrained (job
+   `uet_rx_parser_len`; the 65475 cover is reached, so the bound is tight;
+   it fails with the IPv4 length check removed), and the DMA control job,
+   at `FV_DMA_MAXLEN = 65475`, proves the 11-bit counters equal the 32-bit
+   reference counts. Every bit of the narrowed counters toggles in
+   `make coverage`, so their 11 former waivers (198 points) are gone. This
+   replaces the Dec 16 deadness proofs (PR #15), which kept the wide
+   registers and proved their high bits zero.
 
 8. **Formal** — `make formal` (`dv/formal/`, yosys + yosys-smtbmc + z3): BMC,
-   k-induction (unbounded proof) and cover for four blocks.
+   k-induction (unbounded proof) and cover for four blocks (seven jobs).
    - `uet_csr` (`fv_uet_csr.sv`): a legal AXI4-Lite manager is assumed; proved
      — reset values, B/R held and stable until accepted, OKAY responses,
      `AWREADY == WREADY`, exactly one B per write / one R per read with at most
@@ -214,6 +212,12 @@ Done since, per `../DV_STANDARDS.md`:
      Mutation-checked: realign off by a byte, TLAST off by one, `rkey_err`
      without the format gate, beat-1 payload dropped, empty TKEEP on an exact
      64 B tail, a 64-bit bounds sum, no IPv4 length check.
+   - `uet_rx_parser_len` — the same parser with `-D FV_RX_LENONLY`: only the
+     in-RTL assert that every descriptor's length is ≤ `MAX_PAYLOAD` (65475),
+     with no length assumption at all (any frame, any `ses.length`, any IPv4
+     total length). It is the parser half of the DMA's counter-width
+     contract. The 65475 cover is reached (the bound is tight); it fails
+     with the IPv4 length check removed.
    - The parser proof found two RTL bugs (fixed, each with a cocotb test that
      failed before the fix): **bounds wrap** — `offset + length` was summed in
      64 bits, so `offset = 2^64 - 0x100` passed and the DMA wrote below
@@ -279,12 +283,9 @@ Done since, per `../DV_STANDARDS.md`:
     zero-fill beats), and the DMA formal job now leaves TDATA free while TVALID
     is low so the W-stability proof covers it (it fails on the old RTL).
 
-Resolved edge: the DMA's 32-bit `total_beats` is far wider than any legal
-transfer, so in the abstract it could wrap near 4 GiB. That cannot happen for a
-legal descriptor: a legal payload is ≤ 65475 B (16-bit IPv4 total length − 60),
-i.e. ≤ 1025 beats, and the formal proof now asserts `total_beats[31:11] == 0`
-unbounded across that whole range (§7 note). The parser enforces the bound on
-the wire; the DMA proves it never uses the excess bits.
+Resolved edge: the DMA's beat counters can't wrap. They are 11 bits, sized
+to the DMA contract (length ≤ 65475 B, so ≤ 1025 beats), which the parser
+guarantees on the wire and formal proves on both sides (§7, DMA counter widths).
 
 ## 5. Open points
 

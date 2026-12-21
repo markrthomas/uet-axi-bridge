@@ -12,6 +12,12 @@
 //     byte-0-aligned beat.
 // On the final B response it pulses commit_{valid,psn} for the PSN scoreboard.
 //
+// Contract: s_desc.length <= MAX_PAYLOAD (65475 B, uet_pkg). The parser only
+// emits such descriptors (its IPv4 total-length check; proved in
+// dv/formal, uet_rx_parser_len), and the beat / burst counters are sized for
+// it: 11-bit beat counters (<= 1025 beats), 7-bit burst counters (<= 64).
+// s_desc.length[31:16] is ignored.
+//
 // Research/DV model, NOT a compliant AXI implementation.
 // =============================================================================
 `include "uet_pkg.sv"
@@ -68,11 +74,11 @@ module uet_axi_dma_wr
   state_e state;
 
   logic [ADDR_W-1:0] addr_q, alignbase;
-  logic [31:0]       len_q;
+  logic [15:0]       len_q;                 // <= MAX_PAYLOAD (65475)
   logic [15:0]       psn_q;
   logic [5:0]        lane_start;
-  logic [31:0]       total_beats, pl_beats, g;
-  logic [7:0]        burst_rem;             // beats left in current burst
+  logic [10:0]       total_beats, pl_beats, g;   // <= 1025 beats
+  logic [6:0]        burst_rem;             // beats left in current burst (<= 64)
 
   logic [DATA_W-1:0] plp;                   // previous payload beat (pl[g-1])
 
@@ -91,19 +97,20 @@ module uet_axi_dma_wr
   assign m_axi_awburst = AXBURST_INCR;
 
   // ---- per-beat (g) geometry (combinational) --------------------------------
-  logic [63:0] end_pos;                     // lane_start + len (shifted span)
-  logic [63:0] g_byte;                      // 64 * g
-  logic [63:0] hi_raw;
+  // 17 bits hold every value: end_pos <= 63 + 65475, g_byte <= 64 * 1025
+  logic [16:0] end_pos;                     // lane_start + len (shifted span)
+  logic [16:0] g_byte;                      // 64 * g
+  logic [16:0] hi_raw;
   logic [5:0]  lo_i, hi_i;               // first / last strobed lane of beat g
   logic [DATA_W-1:0] beat_data, pl_cur;
 
-  assign end_pos = {58'd0, lane_start} + {32'd0, len_q};
-  assign g_byte  = {26'd0, g, 6'b0};
-  assign hi_raw  = end_pos - 64'd1 - g_byte;
+  assign end_pos = {11'd0, lane_start} + {1'b0, len_q};
+  assign g_byte  = {g, 6'b0};
+  assign hi_raw  = end_pos - 17'd1 - g_byte;
 
   always_comb begin
-    lo_i = (g == 32'd0) ? lane_start : 6'd0;
-    hi_i = (hi_raw >= 64'd63) ? 6'd63 : hi_raw[5:0];
+    lo_i = (g == 11'd0) ? lane_start : 6'd0;
+    hi_i = (hi_raw >= 17'd63) ? 6'd63 : hi_raw[5:0];
   end
 
   assign pl_cur    = (g < pl_beats) ? s_pl_tdata : '0;
@@ -117,27 +124,27 @@ module uet_axi_dma_wr
   // ---- burst (AW) sizing (combinational) ------------------------------------
   logic [63:0] burst_start_addr;
   logic [5:0]  off4k6;
-  logic [31:0] beats_rem;
-  logic [7:0]  beats_to_4k, beats_left, burst_beats;
+  logic [10:0] beats_rem;
+  logic [6:0]  beats_to_4k, beats_left, burst_beats;   // each <= 64
 
-  assign burst_start_addr = alignbase + g_byte;
+  assign burst_start_addr = alignbase + {47'd0, g_byte};
   assign off4k6      = burst_start_addr[11:6];          // 64-aligned 4K offset
-  assign beats_to_4k = 8'd64 - {2'd0, off4k6};          // (4096-off4k)/64
+  assign beats_to_4k = 7'd64 - {1'b0, off4k6};          // (4096-off4k)/64
   assign beats_rem   = total_beats - g;
-  assign beats_left  = (beats_rem > 32'd64) ? 8'd64 : beats_rem[7:0];
+  assign beats_left  = (beats_rem > 11'd64) ? 7'd64 : beats_rem[6:0];
   assign burst_beats = (beats_to_4k < beats_left) ? beats_to_4k : beats_left;
 
   // ---- AW / W / B drive -----------------------------------------------------
   always_comb begin
-    m_axi_awaddr  = (g == 32'd0) ? addr_q : burst_start_addr;
-    m_axi_awlen   = burst_beats - 8'd1;
+    m_axi_awaddr  = (g == 11'd0) ? addr_q : burst_start_addr;
+    m_axi_awlen   = {1'b0, burst_beats} - 8'd1;
     m_axi_awvalid = (state == S_AW);
 
     // zero-fill beats carry no strobes and no data: the payload bus is not
     // held while TVALID is low, so W must not follow it (AXI W stability)
     m_axi_wdata   = zfill ? '0 : beat_data;
     m_axi_wstrb   = zfill ? '0 : lanemask(lo_i, hi_i);
-    m_axi_wlast   = (burst_rem == 8'd1);
+    m_axi_wlast   = (burst_rem == 7'd1);
     m_axi_wvalid  = (state == S_W) & ((g < pl_beats) ? (s_pl_tvalid | ab) : 1'b1);
     s_pl_tready   = (state == S_W) & (g < pl_beats) & m_axi_wready & ~ab;
 
@@ -149,6 +156,11 @@ module uet_axi_dma_wr
 
   logic w_fire;
   assign w_fire = m_axi_wvalid & m_axi_wready;
+
+  // descriptor beat counts, 17-bit sums (no wrap for len <= 65535)
+  logic [16:0] tot_sum, plb_sum;
+  assign tot_sum = {11'd0, s_desc.addr[5:0]} + {1'b0, s_desc.length[15:0]} + 17'd63;
+  assign plb_sum = {1'b0, s_desc.length[15:0]} + 17'd63;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -171,15 +183,15 @@ module uet_axi_dma_wr
           if (s_desc_valid) begin
             addr_q      <= s_desc.addr;
             alignbase   <= {s_desc.addr[ADDR_W-1:6], 6'b0};
-            len_q       <= s_desc.length;
+            len_q       <= s_desc.length[15:0];
             psn_q       <= s_desc.psn;
             lane_start  <= s_desc.addr[5:0];
-            total_beats <= ({26'd0, s_desc.addr[5:0]} + s_desc.length + 32'd63) >> 6;
-            pl_beats    <= (s_desc.length + 32'd63) >> 6;
+            total_beats <= tot_sum[16:6];       // ceil((lane + len) / 64)
+            pl_beats    <= plb_sum[16:6];       // ceil(len / 64)
             g           <= '0;
             plp         <= '0;
             abort_q     <= 1'b0;
-            state       <= (s_desc.length == 32'd0) ? S_DONE : S_AW;
+            state       <= (s_desc.length[15:0] == 16'd0) ? S_DONE : S_AW;
           end
         end
 
@@ -194,9 +206,9 @@ module uet_axi_dma_wr
           if (w_fire) begin
             if (g < pl_beats && !ab)
               plp <= s_pl_tdata;
-            g         <= g + 32'd1;
-            burst_rem <= burst_rem - 8'd1;
-            if (burst_rem == 8'd1)
+            g         <= g + 11'd1;
+            burst_rem <= burst_rem - 7'd1;
+            if (burst_rem == 7'd1)
               state <= S_B;
           end
         end
@@ -215,7 +227,9 @@ module uet_axi_dma_wr
 
   // ---- silence unused inputs (length is authoritative, not tkeep/tlast) -----
   logic _unused;
-  assign _unused = &{1'b0, s_pl_tkeep, s_pl_tlast, m_axi_bresp, s_desc.msg_id};
+  // length[31:16] is zero by contract (length <= MAX_PAYLOAD)
+  assign _unused = &{1'b0, s_pl_tkeep, s_pl_tlast, m_axi_bresp, s_desc.msg_id,
+                     s_desc.length[31:16], tot_sum[5:0], plb_sum[5:0]};
 
 `ifdef FORMAL
   // AXI4 write-master, packet and data-placement properties; see the file.

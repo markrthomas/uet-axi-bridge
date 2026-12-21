@@ -32,7 +32,7 @@ metrics/    dv-swarm-kit collector + dashboard (metrics.json repo-owned; metrics
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov) + `cov_report.py`: 100 % of coverable line/branch/toggle points, waivers in `dv/verilator/coverage_waivers.txt`; fails on a stale or unmatched waiver |
-| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (whole frames + any frame) (`dv/formal/`) |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (whole frames + any frame + length bound) (`dv/formal/`) |
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
 | `make wave-check-all` | dump + check all 15 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
 | `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
@@ -66,7 +66,10 @@ slave + register semantics and the PSN-scoreboard invariants (tracker proved at
 engine (AXI4 write-master rules, 4 KB split, packet accounting; exact WSTRB +
 byte placement with free payload), and the RX parser (framing, accept/status
 incl. 65-bit bounds + IPv4 length check, descriptor decode, payload beats /
-TKEEP / bytes for whole frames), all covers reached.
+TKEEP / bytes for whole frames; every descriptor <= `MAX_PAYLOAD` for any
+input, job `uet_rx_parser_len`), all covers reached. The DMA's counters are
+sized to that contract (11-bit beat, 7-bit burst); its control job proves them
+equal to 32-bit reference counts.
 
 Truncated frames: the parser counts real frame bytes and, for an accepted frame
 that ends short, holds `pl_abort` until the DMA is idle; the DMA zero-fills the
