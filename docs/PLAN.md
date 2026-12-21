@@ -287,6 +287,21 @@ Resolved edge: the DMA's beat counters can't wrap. They are 11 bits, sized
 to the DMA contract (length ≤ 65475 B, so ≤ 1025 beats), which the parser
 guarantees on the wire and formal proves on both sides (§7, DMA counter widths).
 
+13. **Throughput study** (`make perf`, `docs/THROUGHPUT.md`) — the Verilator
+    harness's `+perf` mode sweeps payload length × start lane × AXI B latency
+    with every ready high and times commits (ACK to ACK). The measured rate
+    matches a single-outstanding DMA model, clocks/packet = W beats + bursts ×
+    (2 + L) + 3, at all 65 points (within 0.15 %); `perf_report.py` fails
+    `make perf` if a point leaves the model by > 1 %, and CI runs it. The UVM
+    env's `uet_perf_test` measures the same rate independently (UVM agents, a
+    fixed B latency counted from each burst's last W) and fails > 2 % off.
+    Finding: the DMA, not the RX link, limits throughput everywhere —
+    ≥ 4 KB payloads reach 91–97 % of the link ceiling at B latency ≤ 4 clocks
+    but ~50 % at 64; small payloads are far below it. A DMA with ~4 bursts
+    outstanding would recover 2–3× for ≥ 1 KB payloads at tens of clocks of B
+    latency; small-packet line rate needs much deeper pipelining. Not built:
+    the doc's recommendation is to measure the target fabric's B latency first.
+
 ## 5. Open points
 
 - **`UET_UDP_PORT`** — *resolved.* Set to `0x12B9` (4793), the IANA-registered

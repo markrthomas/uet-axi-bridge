@@ -4,6 +4,8 @@
 # coverage.info (lcov) at the repo root.
 # `make trace` builds the same harness with --trace-fst instead (own obj dir,
 # no coverage) and writes trace.fst here — the waves of everything it drives.
+# `make perf` builds it optimized, without coverage or trace (obj_dir_perf/),
+# and runs the throughput sweep (+perf): perf.csv here, then perf_report.py.
 
 VERILATOR ?= verilator
 RTL_DIR   := $(abspath ../../rtl)
@@ -21,7 +23,11 @@ TRACE_DIR := obj_dir_trace
 TFLAGS    := --cc --exe --build --trace-fst -Wall -Wno-fatal \
              -I$(RTL_DIR) --top-module $(TOP)
 
-.PHONY: all run build clean trace
+PERF_DIR  := obj_dir_perf
+PFLAGS    := --cc --exe --build -O3 -Wall -Wno-fatal -CFLAGS -O2 \
+             -I$(RTL_DIR) --top-module $(TOP)
+
+.PHONY: all run build clean trace perf
 all: run
 
 build: $(OBJ_DIR)/V$(TOP)
@@ -40,5 +46,13 @@ trace: $(TRACE_DIR)/V$(TOP)
 	rm -f trace.fst
 	./$(TRACE_DIR)/V$(TOP)
 
+$(PERF_DIR)/V$(TOP): sim_main.cpp $(VSRCS)
+	$(VERILATOR) $(PFLAGS) --Mdir $(PERF_DIR) $(VSRCS) sim_main.cpp -o V$(TOP)
+
+perf: $(PERF_DIR)/V$(TOP)
+	rm -f perf.csv
+	./$(PERF_DIR)/V$(TOP) +perf
+	python3 perf_report.py perf.csv
+
 clean:
-	rm -rf $(OBJ_DIR) $(TRACE_DIR) coverage.dat trace.fst
+	rm -rf $(OBJ_DIR) $(TRACE_DIR) $(PERF_DIR) coverage.dat trace.fst perf.csv

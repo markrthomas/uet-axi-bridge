@@ -228,6 +228,8 @@ __marimo__/
 # ---- RTL/DV build artifacts -------------------------------------------------
 obj_dir/
 obj_dir_trace/
+obj_dir_perf/
+dv/verilator/perf.csv
 sim_build/
 wave_build/
 results.xml

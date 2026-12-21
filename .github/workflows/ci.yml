@@ -41,6 +41,8 @@ jobs:
           sudo apt-get install -y verilator
       - name: make coverage
         run: make coverage
+      - name: make perf (throughput sweep vs the DMA timing model)
+        run: make perf
       - name: Upload coverage
         if: hashFiles('coverage.info') != ''
         uses: actions/upload-artifact@v4

@@ -50,6 +50,9 @@ package uet_uvm_pkg;
     // back-pressure: percent of cycles each ready / valid is offered
     int unsigned rx_valid_pct = 100, aw_ready_pct = 100, w_ready_pct = 100;
     int unsigned tx_ready_pct = 100, b_delay_max  = 0;
+    // >= 0: every B response comes exactly this many cycles after its burst's
+    // last W beat (throughput test); < 0: random 0..b_delay_max
+    int          b_delay_fixed = -1;
     function new(string name = "uet_cfg"); super.new(name); endfunction
     function void randomize_bp();
       rx_valid_pct = urand(40, 100); aw_ready_pct = urand(30, 100);
@@ -139,6 +142,7 @@ package uet_uvm_pkg;
   class ack_frame extends uvm_object;
     `uvm_object_utils(ack_frame)
     bit [511:0] d;
+    longint unsigned cyc;               // clock cycle of the TX handshake
     function new(string name = "ack_frame"); super.new(name); endfunction
   endclass
 
@@ -358,6 +362,7 @@ package uet_uvm_pkg;
               void'(q_addr.pop_front()); void'(q_len.pop_front());
               wbeat = 0;
               b_owed++;
+              if (cfg.b_delay_fixed >= 0) b_wait = cfg.b_delay_fixed;
             end else wbeat++;
           end
         end
@@ -365,7 +370,7 @@ package uet_uvm_pkg;
         if (vif.bvalid && vif.bready) begin
           vif.bvalid <= 0;
           b_owed--;
-          b_wait = urand(0, cfg.b_delay_max);
+          if (cfg.b_delay_fixed < 0) b_wait = urand(0, cfg.b_delay_max);
         end else if (!vif.bvalid && b_owed > 0) begin
           if (b_wait == 0) vif.bvalid <= 1; else b_wait--;
         end
@@ -390,11 +395,14 @@ package uet_uvm_pkg;
       if (!uvm_config_db#(uet_cfg)::get(this, "", "cfg", cfg)) `uvm_fatal("TX", "no cfg")
     endfunction
     task run_phase(uvm_phase phase);
+      longint unsigned cyc = 0;
       vif.tx_tready <= 0;
       forever begin
         @(posedge vif.clk);
+        cyc++;
         if (vif.rst_n && vif.tx_tvalid && vif.tx_tready) begin
           ack_frame a = ack_frame::type_id::create("a");
+          a.cyc = cyc;
           if (!vif.tx_tlast || vif.tx_tkeep != '1) `uvm_error("TX", "ACK is not one full TLAST beat")
           a.d = vif.tx_tdata;
           ack_ap.write(a);
@@ -664,6 +672,11 @@ package uet_uvm_pkg;
     int unsigned w[pk_kind_e];         // weights
     int unsigned max_len = 600;
     int unsigned ooo_group = 1;        // 1 = in order
+    // throughput mode: every packet fixed_len bytes, written back to back into
+    // a contiguous buffer starting at offset lane (stride rounded up to 64 B)
+    int unsigned fixed_len = 0;
+    int unsigned lane = 0;
+    longint unsigned next_off;
     bit [15:0]   next_psn;
     bit [15:0]   pending[$];
     int unsigned sent;                  // frames handed to the driver
@@ -698,6 +711,11 @@ package uet_uvm_pkg;
       it.payload = new[len];
       foreach (it.payload[i]) it.payload[i] = 8'(urand(0, 255));
       it.rkey = cfg.rkey;
+      if (fixed_len != 0) begin
+        it.offset = 64'(lane) + 64'(next_off);
+        next_off += (longint'(len) + 63) / 64 * 64;
+        return;
+      end
       // offsets: often right below a 4 KB boundary, often unaligned
       if (len < cfg.mr_len) begin
         if (urand(0, 1)) begin
@@ -712,7 +730,7 @@ package uet_uvm_pkg;
       repeat (n) begin
         uet_pkt_item it = uet_pkt_item::type_id::create("it");
         it.kind = pick();
-        fill(it, urand(0, max_len));
+        fill(it, fixed_len != 0 ? fixed_len : urand(0, max_len));
         it.psn = good_psn();
         held   = it.psn;
         case (it.kind)
@@ -784,8 +802,11 @@ package uet_uvm_pkg;
     task drain(axil_seq a);
       bit [31:0] st;
       int idle = 0;
+      // quiet for longer than the longest B delay: a burst waiting for its B
+      // response leaves every bus idle for that long
+      int quiet = 64 + int'(cfg.b_delay_max) + (cfg.b_delay_fixed > 0 ? cfg.b_delay_fixed : 0);
       // idle = not ACTIVE for a while, and nothing on RX / TX
-      while (idle < 64) begin
+      while (idle < quiet) begin
         @(posedge vif.clk);
         if (vif.rx_tvalid || vif.tx_tvalid || vif.awvalid || vif.wvalid || vif.bvalid) idle = 0;
         else idle++;
@@ -846,6 +867,53 @@ package uet_uvm_pkg;
       s.w[PK_GOOD] = 4; s.w[PK_BAD_RKEY] = 1; s.w[PK_OOB] = 1; s.w[PK_WRAP] = 1;
       s.w[PK_IPLEN] = 1; s.w[PK_TRUNC] = 2; s.w[PK_LONG] = 1; s.w[PK_RUNT] = 1;
       s.w[PK_NOTUET] = 1; s.w[PK_DUP] = 1;
+    endfunction
+  endclass
+
+  // Throughput: back-to-back in-order packets of +PERF_LEN bytes (default 4096)
+  // at lane +PERF_LANE (0) into a contiguous buffer, no back-pressure, every B
+  // exactly +PERF_BLAT cycles (16) after its burst's last W. Measures payload
+  // bytes per clock between the first and last ACK and checks it against the
+  // single-outstanding DMA model of dv/verilator/perf_report.py, computed here
+  // from the address arithmetic: per packet, W beats + bursts * (2 + L) + 3.
+  class uet_perf_test extends uet_base_test;
+    `uvm_component_utils(uet_perf_test)
+    int unsigned plen = 4096, lane = 0, npkt = 40;
+    int          blat = 16;
+    function new(string name, uvm_component parent); super.new(name, parent); endfunction
+    virtual function void configure();
+      void'($value$plusargs("PERF_LEN=%d", plen));
+      void'($value$plusargs("PERF_LANE=%d", lane));
+      void'($value$plusargs("PERF_BLAT=%d", blat));
+      cfg.mr_len = 32'h0100_0000;              // 16 MiB
+      cfg.b_delay_fixed = blat;
+    endfunction
+    virtual function void mix(pkt_mix_seq s);
+      s.n = npkt; s.fixed_len = plen; s.lane = lane; s.next_off = 0;
+      s.w[PK_GOOD] = 1;
+    endfunction
+    function void check_phase(uvm_phase phase);
+      longint unsigned stride = (longint'(plen) + 63) / 64 * 64, dc;
+      real model_cyc = 0, meas, model;
+      super.check_phase(phase);
+      if (env.sb.acks.size() != npkt) begin
+        `uvm_error("PERF", $sformatf("%0d ACKs, expected one per packet (%0d)", env.sb.acks.size(), npkt))
+        return;
+      end
+      // packets 2..npkt complete between the first and the last ACK
+      for (int i = 1; i < int'(npkt); i++) begin
+        longint unsigned st = longint'(lane) + longint'(i) * stride, en = st + longint'(plen);
+        longint unsigned beats  = (en + 63) / 64 - st / 64;
+        longint unsigned bursts = (en - 1) / 4096 - st / 4096 + 1;   // 64-beat bursts = 4 KB pages
+        model_cyc += real'(beats) + real'(bursts) * real'(2 + blat) + 3.0;
+      end
+      dc    = env.sb.acks[npkt - 1].cyc - env.sb.acks[0].cyc;
+      meas  = real'(npkt - 1) * real'(plen) / real'(dc);
+      model = real'(npkt - 1) * real'(plen) / model_cyc;
+      `uvm_info("PERF", $sformatf("len %0d lane %0d B-latency %0d: measured %0.2f B/clk, model %0.2f B/clk (%0d packets)",
+                plen, lane, blat, meas, model, npkt), UVM_LOW)
+      if (meas < model * 0.98 || meas > model * 1.02)
+        `uvm_error("PERF", "throughput is more than 2% off the single-outstanding DMA model")
     endfunction
   endclass
 

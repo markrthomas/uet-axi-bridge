@@ -23,7 +23,7 @@ RTL_SRCS  := $(RTL)/uet_pkg.sv $(RTL)/uet_csr.sv $(RTL)/uet_rx_parser.sv \
              $(RTL)/uet_axi_bridge.sv
 TB_SRCS   := uet_bus_if.sv uet_uvm_pkg.sv tb_top.sv
 JOBS      ?= $(shell nproc 2>/dev/null || echo 2)
-TESTS     ?= uet_smoke_test uet_err_test uet_abort_test uet_rand_test
+TESTS     ?= uet_smoke_test uet_err_test uet_abort_test uet_perf_test uet_rand_test
 SEEDS     ?= 1 2 3
 NPKT      ?= 200
 BIN       := obj_dir/Vtb_top
