@@ -12,7 +12,9 @@
 // The payload starts at byte PROLOGUE_LEN (74) = 1 beat + 10 bytes, a constant
 // offset, so realignment is a fixed 2-beat barrel shift (plan "Step 2").
 // Backpressure on m_pl_tready propagates to s_axis_rx_tready. A new packet is
-// admitted only when the DMA is free (dma_busy == 0): single-outstanding.
+// admitted only when the DMA's issue side is free (dma_busy == 0; the bridge
+// drives it with the DMA's issue_busy, so the DMA may still have bursts of
+// earlier packets awaiting their B).
 //
 // Research/DV model, NOT a compliant UET implementation.
 // =============================================================================

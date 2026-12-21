@@ -43,7 +43,7 @@ make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser (~8 min)
 make waves      # dump test_ooo_delivery + open dv/waves/ooo_delivery.gtkw
 make wave-<t>   # same for any directed test; wave-check-all checks all 15
 make trace      # Verilator harness FST trace (dv/verilator/trace.fst)
-make perf       # throughput sweep vs the DMA timing model (docs/THROUGHPUT.md)
+make perf       # throughput sweep, DMA_OUTSTANDING 1 and 4, vs the DMA timing model (docs/THROUGHPUT.md)
 make uvm        # UVM env on Verilator >= 5.030 + uvm-core (dv/uvm/verilator)
 make uvm-vcs    # single-file UVM env for Synopsys VCS (dv/uvm/vcs)
 make uvm-vcs-vlt  # that same file run on Verilator + uvm-core

@@ -36,7 +36,7 @@ metrics/    dv-swarm-kit collector + dashboard (metrics.json repo-owned; metrics
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
 | `make wave-check-all` | dump + check all 15 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
 | `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
-| `make perf` | throughput sweep (payload × start lane × B latency) in the Verilator harness → `dv/verilator/perf.csv`; `perf_report.py` fails if any point leaves the single-outstanding DMA timing model by > 1 % (`docs/THROUGHPUT.md`) |
+| `make perf` | throughput sweep (payload × start lane × B latency) in the Verilator harness at `DMA_OUTSTANDING` = 1 and 4 (`PERF_OUTS`) → `dv/verilator/perf_<N>.csv`; `perf_report.py` fails if any point leaves the DMA timing recurrence by > 1 % (`docs/THROUGHPUT.md`) |
 | `make uvm` | UVM env on Verilator ≥ 5.030 + Accellera uvm-core (`dv/uvm/verilator`, smoke/err/abort/perf/rand × `SEEDS`) |
 | `make uvm-vcs` | single-file UVM env `dv/uvm/vcs/uet_uvm_tb.sv` on Synopsys VCS (`COV=1` for `-cm` + urg); `n/a` without `vcs` |
 | `make uvm-vcs-vlt` | that same file on Verilator + uvm-core (portability check) |
@@ -49,7 +49,7 @@ metrics/    dv-swarm-kit collector + dashboard (metrics.json repo-owned; metrics
 Done and green (`make regress`, 15 cocotb tests): `uet_pkg`, `uet_csr`
 (AXI4-Lite), `uet_rx_parser` (parse + validation + realign + payload stream),
 `uet_axi_dma_wr` (AXI4-MM write: lane placement, 4 KB split, `wstrb`,
-single-outstanding), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
+up to `DMA_OUTSTANDING` = 4 bursts in flight, in-order commits), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
 (ACK frames), and the top wiring all six. Verified: CSR, RX validation, in-order
 placement (1 B–1000 B), unaligned offsets, 4 KB split, backpressure, in-order
 ACK + address swap, out-of-order delivery (PSN 3→1→4→2), wrapping-offset bounds
@@ -108,6 +108,13 @@ Next (see `docs/PLAN.md`): open points only (spec alignment items).
   view folds a signal's toggle bits into its declaration line and marks it hit
   when any bit toggles, so judge coverage from `cov_report.py`'s per-point
   numbers, not the lcov figure.
+- DMA bursts in flight (`DMA_OUTSTANDING`): any AXI slave model must accept
+  AWs while earlier bursts still await B (queue AWs, owe one B per WLAST, in
+  order). Formal runs the DMA at `MAX_OUT = 2` (`FV_OUT` in the harness); the
+  "B only when owed" environment assumption lives in the props file, on the
+  counter its invariants use. A DMA timing change must update the recurrence
+  in `dv/verilator/perf_report.py` and `uet_perf_test` (`make perf` fails
+  otherwise).
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py`, and both UVM envs build headers in
   `uet_pkt_item::build` — change all of them together.

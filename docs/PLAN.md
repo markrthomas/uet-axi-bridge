@@ -36,7 +36,7 @@ Single clock `clk`, active-low synchronous reset `rst_n`.
 | 1 | `uet_csr.sv` | AXI4-Lite CSR block | **done** |
 | 2 | `uet_rx_parser.sv` | outer + UET PDS/SES parse, validation, write descriptor, payload realign + stream (backpressure) | **done** |
 | 2 | — payload realignment | fixed 2-beat barrel shift onto byte-0 | **done** (in parser) |
-| 3 | `uet_axi_dma_wr.sv` | AXI4-MM write engine: AW/W/B, lane shift, 4 KB split, `wstrb`, single-outstanding, commit pulse | **done** |
+| 3 | `uet_axi_dma_wr.sv` | AXI4-MM write engine: AW/W/B, lane shift, 4 KB split, `wstrb`, up to `DMA_OUTSTANDING` (4) bursts in flight, in-order commits | **done** |
 | 4 | `uet_pds_tracker.sv` | PSN sliding-window scoreboard (parametric `WIN`, 256 in the bridge), cumulative ACK advance | **done** |
 | 4 | `uet_tx_framer.sv` | build + send 64 B UET ACK frames (swap MAC/IP/UDP, SACK bitmap) | **done** |
 | — | `uet_axi_bridge.sv` | top-level structural wrapper | **done** (all six modules wired) |
@@ -54,7 +54,8 @@ Single clock `clk`, active-low synchronous reset `rst_n`.
   `offset+len ≤ MR_LEN` bounds), emits a one-cycle write descriptor + the outer
   header (for the ACK), then realigns the payload (fixed 2-beat barrel shift so
   payload byte 0 lands on byte lane 0) and streams it with backpressure. A new
-  packet is admitted only when the DMA is free (single-outstanding).
+  packet is admitted only when the DMA's issue side is free (earlier packets'
+  bursts may still await their B).
 
 ### Done — Step 3 (payload DMA)
 
@@ -299,8 +300,28 @@ guarantees on the wire and formal proves on both sides (§7, DMA counter widths)
     ≥ 4 KB payloads reach 91–97 % of the link ceiling at B latency ≤ 4 clocks
     but ~50 % at 64; small payloads are far below it. A DMA with ~4 bursts
     outstanding would recover 2–3× for ≥ 1 KB payloads at tens of clocks of B
-    latency; small-packet line rate needs much deeper pipelining. Not built:
-    the doc's recommendation is to measure the target fabric's B latency first.
+    latency; small-packet line rate needs much deeper pipelining.
+
+14. **Bursts in flight** (`DMA_OUTSTANDING`, default 4; `docs/THROUGHPUT.md`)
+    — built after the study: the DMA's issue side no longer waits for B; an
+    in-order completion queue {final, aborted, PSN} per burst turns each
+    packet's final B into its commit, so commits keep descriptor order. The
+    final burst's entry waits (`S_FIN`) until the parser closes the frame or
+    aborts it (a truncated frame can deliver every payload beat and only turn
+    out short at RX TLAST — the cocotb truncated-frame test caught the first
+    version committing it). Gain: ≥ 4 KB payloads at 96–98 % of the link up to
+    B latency 128 (from 21–62 B/clk), 1 KB 4× at L = 64. `make perf` sweeps
+    N = 1 and 4 against an executable timing recurrence (130 points within
+    0.44 %; fails > 1 %); UVM `uet_perf_test` agrees to the digit. Formal at
+    `MAX_OUT = 2`: AXI rules with the in-flight bound, completion queue equal
+    to a spec-level shadow queue (commits = in-order final non-aborted Bs),
+    unbounded, 11 covers; mutants (one burst too many, commit ignoring abort,
+    final entry at its last W) fail. The cocotb and C++ memory models now
+    accept any number of outstanding bursts; the C++ harness fills all four
+    slots (incl. an abort before a tail burst's AW, a frame open after its
+    payload, a zero-length packet behind bursts) and stays at 100 % of
+    coverable points; the UVM random test's B delay goes up to 48 clocks so
+    it fills them too.
 
 ## 5. Open points
 

@@ -1,5 +1,6 @@
 // =============================================================================
-// uet_axi_dma_wr.sv — AXI4-MM write engine (AW/W/B), single-outstanding.
+// uet_axi_dma_wr.sv — AXI4-MM write engine (AW/W/B), up to MAX_OUT bursts in
+// flight.
 //
 // Takes a write descriptor {addr, length, psn} and a byte-0-aligned payload
 // AXI4-Stream and writes payload byte i to memory address addr+i over a 512-bit
@@ -11,6 +12,25 @@
 //   * a tail "flush" beat when the lane shift pushes payload past the last
 //     byte-0-aligned beat.
 // On the final B response it pulses commit_{valid,psn} for the PSN scoreboard.
+//
+// Outstanding bursts (MAX_OUT, >= 1): the issue side (AW / W) does not wait
+// for B. After a burst's last W beat it goes straight to the packet's next
+// burst, or back to idle for the next descriptor, as long as fewer than
+// MAX_OUT bursts are awaiting their B. Each burst leaves a completion entry
+// {final burst of its packet, aborted, psn}; B responses
+// (in order: one AXI ID) pop them, and a final, non-aborted entry commits its
+// PSN. So commits stay in descriptor order, each after its packet's last B.
+// A non-final burst's entry goes in at its last W beat. The final burst's
+// entry waits (S_FIN) until the parser closes the frame (frame_open low) or
+// aborts it: a truncated frame can deliver every payload beat (the last one
+// short) and only turns out short at its RX TLAST, after the DMA has written
+// it. BREADY stays low while the queue is empty, so the final B can't
+// overtake its entry.
+// A zero-length packet has no burst: it waits for the bursts in flight to
+// complete, then commits. issue_busy = the issue side holds a descriptor
+// (the parser admits the next packet when it drops); busy = anything in
+// flight, issue side or completion (CSR STATUS.ACTIVE). MAX_OUT = 1 is the
+// classic single-outstanding engine (next AW only after the previous B).
 //
 // Contract: s_desc.length <= MAX_PAYLOAD (65475 B, uet_pkg). The parser only
 // emits such descriptors (its IPv4 total-length check; proved in
@@ -24,14 +44,17 @@
 
 module uet_axi_dma_wr
   import uet_pkg::*;
-(
+#(
+    parameter int MAX_OUT = 4           // bursts in flight (AW sent, B not yet)
+) (
     input  logic              clk,
     input  logic              rst_n,
 
     // ---- descriptor in (1-cycle strobe) ------------------------------------
     input  wr_desc_t          s_desc,
-    input  logic              s_desc_valid,
-    output logic              busy,
+    input  logic              s_desc_valid,     // accepted when !issue_busy
+    output logic              issue_busy,       // descriptor in the issue side
+    output logic              busy,             // issue side or a B outstanding
 
     // ---- byte-0-aligned payload AXI4-Stream slave --------------------------
     input  logic [DATA_W-1:0] s_pl_tdata,
@@ -40,8 +63,10 @@ module uet_axi_dma_wr
     output logic              s_pl_tready,
     input  logic              s_pl_tlast,
     // level from the parser once a frame turned out shorter than its header
-    // said; held until this engine is idle. No payload follows it.
+    // said; held until the issue side is idle. No payload follows it.
     input  logic              pl_abort,
+    // the parser is still inside the current frame (its busy); see S_FIN
+    input  logic              frame_open,
 
     // ---- AXI4-MM write master ----------------------------------------------
     output logic [ADDR_W-1:0] m_axi_awaddr,
@@ -70,7 +95,9 @@ module uet_axi_dma_wr
       lanemask[i] = (i[5:0] >= lo) && (i[5:0] <= hi);
   endfunction
 
-  typedef enum logic [2:0] { S_IDLE, S_AW, S_W, S_B, S_DONE } state_e;
+  // S_FIN: final burst written, waiting for the frame to close or abort
+  // S_Z:   zero-length packet waiting for the bursts in flight to complete
+  typedef enum logic [2:0] { S_IDLE, S_AW, S_W, S_FIN, S_Z, S_DONE } state_e;
   state_e state;
 
   logic [ADDR_W-1:0] addr_q, alignbase;
@@ -88,11 +115,26 @@ module uet_axi_dma_wr
   // strobes: zero-fill applies only to beats waiting for payload, which are not
   // presented). After the next B no further burst is issued and the commit is
   // skipped: no ACK, so the sender retransmits. Bytes already written stay.
+  // (With bursts outstanding: the burst in progress completes zero-filled and
+  // carries the packet's final, aborted completion entry; an abort before the
+  // next burst's AW issues no burst at all, so no final entry, no commit.)
   logic abort_q, ab, zfill;
   assign ab    = abort_q | pl_abort;
   assign zfill = (state == S_W) & ab & (g < pl_beats);
 
-  assign busy        = (state != S_IDLE);
+  // ---- outstanding bursts and the in-order completion queue -----------------
+  localparam int                OUT_W   = $clog2(MAX_OUT + 1);
+  localparam logic [OUT_W-1:0]  OUT_MAX = MAX_OUT[OUT_W-1:0];
+  localparam int                EW      = 18;     // {final, aborted, psn}
+  logic [OUT_W-1:0]      ocnt;       // AW accepted, B not yet
+  logic [OUT_W-1:0]      ccnt;       // completion entries (bursts past WLAST)
+  logic [MAX_OUT*EW-1:0] cq;         // completion FIFO, head at [EW-1:0]
+  logic                  aw_hold;    // AWVALID raised and not yet accepted
+  logic                  commit_q;   // final B popped: commit next cycle
+  logic [15:0]           commit_psn_q;
+
+  assign issue_busy  = (state != S_IDLE);
+  assign busy        = issue_busy | (ocnt != '0) | commit_q;
   assign m_axi_awsize  = AXSIZE_64B;
   assign m_axi_awburst = AXBURST_INCR;
 
@@ -138,7 +180,8 @@ module uet_axi_dma_wr
   always_comb begin
     m_axi_awaddr  = (g == 11'd0) ? addr_q : burst_start_addr;
     m_axi_awlen   = {1'b0, burst_beats} - 8'd1;
-    m_axi_awvalid = (state == S_AW);
+    // a free slot, and no abort before the AW went up (once up it is held)
+    m_axi_awvalid = (state == S_AW) & (aw_hold | ((ocnt != OUT_MAX) & ~ab));
 
     // zero-fill beats carry no strobes and no data: the payload bus is not
     // held while TVALID is low, so W must not follow it (AXI W stability)
@@ -148,14 +191,44 @@ module uet_axi_dma_wr
     m_axi_wvalid  = (state == S_W) & ((g < pl_beats) ? (s_pl_tvalid | ab) : 1'b1);
     s_pl_tready   = (state == S_W) & (g < pl_beats) & m_axi_wready & ~ab;
 
-    m_axi_bready  = (state == S_B);
+    m_axi_bready  = (ccnt != '0);
 
-    commit_valid  = (state == S_DONE) & ~ab;
-    commit_psn    = psn_q;
+    // a final B (registered), or a zero-length packet once nothing is in
+    // flight: never both in one cycle (S_Z leaves only with ccnt == 0 and no
+    // commit pending)
+    commit_valid  = commit_q | ((state == S_DONE) & ~ab);
+    commit_psn    = commit_q ? commit_psn_q : psn_q;
   end
 
-  logic w_fire;
-  assign w_fire = m_axi_wvalid & m_axi_wready;
+  logic w_fire, aw_fire, b_fire, last_w, pkt_end, fin_push, c_push;
+  assign w_fire  = m_axi_wvalid & m_axi_wready;
+  assign aw_fire = m_axi_awvalid & m_axi_awready;
+  assign b_fire  = m_axi_bvalid & m_axi_bready;
+  assign last_w  = w_fire & (burst_rem == 7'd1);
+  // at a burst's last W beat: is it the packet's final burst?
+  assign pkt_end = ab | ({1'b0, g} + 12'd1 >= {1'b0, total_beats});
+  // the final burst's entry, once the frame is known whole or aborted
+  assign fin_push = (state == S_FIN) & (ab | ~frame_open);
+  assign c_push   = (last_w & ~pkt_end) | fin_push;
+
+  logic [EW-1:0]         c_head, c_new;
+  logic [MAX_OUT*EW-1:0] cq_n;
+  logic [OUT_W-1:0]      ccnt_n;
+  assign c_head = cq[EW-1:0];
+  assign c_new  = {fin_push, fin_push & ab, psn_q};
+  always_comb begin
+    cq_n   = cq;
+    ccnt_n = ccnt;
+    if (b_fire) begin
+      cq_n   = cq >> EW;
+      ccnt_n = ccnt - 1'b1;
+    end
+    if (c_push) begin
+      for (int i = 0; i < MAX_OUT; i++)
+        if (i[OUT_W-1:0] == ccnt_n) cq_n[i*EW +: EW] = c_new;
+      ccnt_n = ccnt_n + 1'b1;
+    end
+  end
 
   // descriptor beat counts, 17-bit sums (no wrap for len <= 65535)
   logic [16:0] tot_sum, plb_sum;
@@ -176,8 +249,21 @@ module uet_axi_dma_wr
       burst_rem   <= '0;
       plp         <= '0;
       abort_q     <= 1'b0;
+      aw_hold     <= 1'b0;
+      ocnt        <= '0;
+      ccnt        <= '0;
+      cq          <= '0;
+      commit_q    <= 1'b0;
+      commit_psn_q <= '0;
     end else begin
       if (state != S_IDLE && pl_abort) abort_q <= 1'b1;
+      // completion side: runs alongside the issue side
+      cq   <= cq_n;
+      ccnt <= ccnt_n;
+      if (aw_fire && !b_fire)      ocnt <= ocnt + 1'b1;
+      else if (b_fire && !aw_fire) ocnt <= ocnt - 1'b1;
+      commit_q     <= b_fire & c_head[EW-1] & ~c_head[EW-2];
+      commit_psn_q <= c_head[15:0];
       unique case (state)
         S_IDLE: begin
           if (s_desc_valid) begin
@@ -191,14 +277,19 @@ module uet_axi_dma_wr
             g           <= '0;
             plp         <= '0;
             abort_q     <= 1'b0;
-            state       <= (s_desc.length[15:0] == 16'd0) ? S_DONE : S_AW;
+            state       <= (s_desc.length[15:0] == 16'd0) ? S_Z : S_AW;
           end
         end
 
         S_AW: begin
-          if (m_axi_awready) begin
+          if (aw_fire) begin
             burst_rem <= burst_beats;
+            aw_hold   <= 1'b0;
             state     <= S_W;
+          end else if (m_axi_awvalid) begin
+            aw_hold   <= 1'b1;
+          end else if (ab) begin
+            state     <= S_IDLE;   // aborted before this burst: issue no more
           end
         end
 
@@ -209,13 +300,17 @@ module uet_axi_dma_wr
             g         <= g + 11'd1;
             burst_rem <= burst_rem - 7'd1;
             if (burst_rem == 7'd1)
-              state <= S_B;
+              state <= pkt_end ? S_FIN : S_AW;
           end
         end
 
-        S_B: begin
-          if (m_axi_bvalid)
-            state <= (ab || g >= total_beats) ? S_DONE : S_AW;
+        S_FIN: begin
+          if (fin_push) state <= S_IDLE;
+        end
+
+        S_Z: begin
+          if (ocnt == '0 && ccnt == '0 && !commit_q)
+            state <= S_DONE;
         end
 
         S_DONE: state <= S_IDLE;

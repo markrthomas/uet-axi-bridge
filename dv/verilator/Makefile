@@ -4,8 +4,10 @@
 # coverage.info (lcov) at the repo root.
 # `make trace` builds the same harness with --trace-fst instead (own obj dir,
 # no coverage) and writes trace.fst here — the waves of everything it drives.
-# `make perf` builds it optimized, without coverage or trace (obj_dir_perf/),
-# and runs the throughput sweep (+perf): perf.csv here, then perf_report.py.
+# `make perf` builds it optimized, without coverage or trace, once per
+# DMA_OUTSTANDING value in PERF_OUTS (obj_dir_perf_<N>/), runs the throughput
+# sweep (+perf) on each (perf_<N>.csv here) and checks every point against the
+# timing model in perf_report.py.
 
 VERILATOR ?= verilator
 RTL_DIR   := $(abspath ../../rtl)
@@ -23,7 +25,7 @@ TRACE_DIR := obj_dir_trace
 TFLAGS    := --cc --exe --build --trace-fst -Wall -Wno-fatal \
              -I$(RTL_DIR) --top-module $(TOP)
 
-PERF_DIR  := obj_dir_perf
+PERF_OUTS ?= 1 4
 PFLAGS    := --cc --exe --build -O3 -Wall -Wno-fatal -CFLAGS -O2 \
              -I$(RTL_DIR) --top-module $(TOP)
 
@@ -46,13 +48,15 @@ trace: $(TRACE_DIR)/V$(TOP)
 	rm -f trace.fst
 	./$(TRACE_DIR)/V$(TOP)
 
-$(PERF_DIR)/V$(TOP): sim_main.cpp $(VSRCS)
-	$(VERILATOR) $(PFLAGS) --Mdir $(PERF_DIR) $(VSRCS) sim_main.cpp -o V$(TOP)
+obj_dir_perf_%/V$(TOP): sim_main.cpp $(VSRCS)
+	$(VERILATOR) $(PFLAGS) -GDMA_OUTSTANDING=$* --Mdir obj_dir_perf_$* $(VSRCS) sim_main.cpp -o V$(TOP)
 
-perf: $(PERF_DIR)/V$(TOP)
-	rm -f perf.csv
-	./$(PERF_DIR)/V$(TOP) +perf
-	python3 perf_report.py perf.csv
+perf: $(foreach n,$(PERF_OUTS),obj_dir_perf_$(n)/V$(TOP))
+	@for n in $(PERF_OUTS); do \
+	  rm -f perf.csv; ./obj_dir_perf_$$n/V$(TOP) +perf +outstanding=$$n > /dev/null || exit 1; \
+	  mv perf.csv perf_$$n.csv; echo "perf: DMA_OUTSTANDING=$$n -> dv/verilator/perf_$$n.csv"; \
+	done
+	python3 perf_report.py $(foreach n,$(PERF_OUTS),perf_$(n).csv)
 
 clean:
-	rm -rf $(OBJ_DIR) $(TRACE_DIR) $(PERF_DIR) coverage.dat trace.fst perf.csv
+	rm -rf $(OBJ_DIR) $(TRACE_DIR) obj_dir_perf_* coverage.dat trace.fst perf*.csv
