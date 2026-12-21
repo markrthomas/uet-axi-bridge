@@ -210,7 +210,7 @@ class AxiMemSlave:
 
 # ---- TX AXI4-Stream monitor (decodes ACK frames) ---------------------------
 PDS_TYPE_ACK = 0x3
-UET_UDP_PORT = 0x4EEE
+UET_UDP_PORT = 0x12B9   # 4793: IANA "uet" UDP port (UEC)
 
 
 class AxisTxMonitor:
@@ -266,7 +266,7 @@ def bytes_to_beats(pkt: bytes, beat_bytes=BEAT_BYTES):
 # ---- UET RUD RDMA-Write packet builder --------------------------------------
 def build_uet_write(psn=0, msg_id=0, rkey=0, offset=0, length=None,
                     payload=None, *, ethertype=0x0800, ip_proto=0x11,
-                    udp_dport=0x4EEE, pds_ctl=0x12, ses_opcode=0x01,
+                    udp_dport=UET_UDP_PORT, pds_ctl=0x12, ses_opcode=0x01,
                     ses_flags=0x03, eth_dst=0, eth_src=0, ip_src=0, ip_dst=0,
                     udp_sport=0, ip_len=None):
     """Build a 74-byte prologue + payload, all big-endian (see register_map.md).

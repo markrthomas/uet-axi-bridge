@@ -137,7 +137,7 @@ with Ethernet/IP/UDP framing.
 | 26 | 4 | `ipv4.src_ip` | |
 | 30 | 4 | `ipv4.dst_ip` | |
 | 34 | 2 | `udp.src_port` | |
-| 36 | 2 | `udp.dst_port` | must equal `UET_UDP_PORT` (`0x4EEE`, see pkg) |
+| 36 | 2 | `udp.dst_port` | must equal `UET_UDP_PORT` (`0x12B9` = 4793, the IANA-registered "uet" UDP port; see pkg) |
 | 38 | 2 | `udp.length` | |
 | 40 | 2 | `udp.csum` | not checked in v1 |
 

@@ -56,7 +56,7 @@ package uet_pkg;
   // ---- expected header constants --------------------------------------------
   localparam logic [15:0] ETHERTYPE_IPV4 = 16'h0800;
   localparam logic [7:0]  IP_PROTO_UDP   = 8'h11;
-  localparam logic [15:0] UET_UDP_PORT   = 16'h4EEE;   // v1 placeholder UET port
+  localparam logic [15:0] UET_UDP_PORT   = 16'h12B9;   // 4793: IANA "uet" UDP port (UEC)
   localparam logic [3:0]  PDS_TYPE_RUD_REQ = 4'h1;     // pds.ctl[7:4]
   localparam logic [3:0]  PDS_TYPE_ACK     = 4'h3;     // pds.ctl[7:4] (TX ACK)
   localparam logic [3:0]  PDS_NEXTHDR_SES  = 4'h2;     // pds.ctl[3:0]

@@ -75,7 +75,7 @@ package uet_uvm_pkg;
     int              ip_len = -1;      // -1: 60 + len (consistent)
     int unsigned     cut;              // > 0: send only this many frame bytes
     int unsigned     extra;            // trailing bytes beyond 74 + len
-    bit [15:0]       dport = 16'h4EEE;
+    bit [15:0]       dport = 16'h12B9;   // 4793: IANA "uet" UDP port (UEC)
     function new(string name = "uet_pkt_item"); super.new(name); endfunction
 
     function void build(output bytes_t f);
@@ -499,7 +499,7 @@ package uet_uvm_pkg;
       rkey  = {h[54], h[55], h[56], h[57]};
       off   = {h[58], h[59], h[60], h[61], h[62], h[63], h[64], h[65]};
       len   = {h[66], h[67], h[68], h[69]};
-      fmt = (et == 16'h0800) && (proto == 8'h11) && (dport == 16'h4EEE) && (ctl == 8'h12) &&
+      fmt = (et == 16'h0800) && (proto == 8'h11) && (dport == 16'h12B9) && (ctl == 8'h12) &&
             (opc == 8'h01) && ({17'd0, iplen} == {1'b0, len} + 33'd60);
       rk  = (rkey == cfg.rkey);
       bd  = ({1'b0, off} + {33'd0, len}) <= {33'd0, cfg.mr_len};
@@ -724,7 +724,7 @@ package uet_uvm_pkg;
             if (urand(0, 1)) d = -d;
             it.ip_len = 60 + int'(it.len) + d;
           end
-          PK_NOTUET:   it.dport = 16'h4EEF;
+          PK_NOTUET:   it.dport = 16'h12BA;   // != UET port -> format reject
           PK_LONG:     it.extra = urand(1, 130);
           PK_RUNT:     it.cut = urand(1, 64);
           PK_DUP:      it.psn = next_psn - 16'(urand(1, 300));   // old: below the window

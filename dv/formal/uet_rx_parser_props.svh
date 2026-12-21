@@ -77,7 +77,7 @@
   wire [31:0] f_hlen      = {f_byte(f_pk, 66), f_byte(f_pk, 67), f_byte(f_pk, 68), f_byte(f_pk, 69)};
 
   // IPv4 total length must equal 60 + ses.length (no wrap: 33-bit compare)
-  wire f_fmt  = f_ethertype == 16'h0800 && f_proto == 8'h11 && f_dport == 16'h4EEE &&
+  wire f_fmt  = f_ethertype == 16'h0800 && f_proto == 8'h11 && f_dport == 16'h12B9 &&
                 f_pdsctl == 8'h12 && f_opc == 8'h01 &&
                 {17'd0, f_iplen} == {1'b0, f_hlen} + 33'd60;
   wire f_rkok = f_rkey == cfg_mr_rkey;
