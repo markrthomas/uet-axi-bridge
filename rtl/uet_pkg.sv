@@ -32,6 +32,12 @@ package uet_pkg;
   // IPv4 total length of an RDMA-Write = IP_TOTLEN_OVERHEAD + ses.length
   // (IPv4 20 + UDP 8 + PDS 8 + SES 24); mirrored in dv/cocotb/bfm.py
   localparam logic [15:0] IP_TOTLEN_OVERHEAD = 16'd60;
+  // Largest payload an accepted packet can carry: the parser requires
+  // IPv4 total length == 60 + ses.length and the total length is 16 bits.
+  // The DMA's counters are sized for it (DMA contract: length <= MAX_PAYLOAD):
+  //   beats per packet <= ceil((63 + 65475) / 64) = 1025  -> 11 bits
+  //   beats per burst  <= 4096 / 64 = 64                    ->  7 bits
+  localparam logic [31:0] MAX_PAYLOAD = 32'd65475;
 
   // outer header byte offsets
   localparam int unsigned OFF_ETHERTYPE = 12;

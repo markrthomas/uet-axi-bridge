@@ -112,7 +112,10 @@ flight, contiguous bursts, one commit per packet after the last B) plus exact
 WSTRB and payload-byte placement with free data; and the RX parser's
 framing and validation (status only on beat 1, mutually exclusive; accept ==
 format incl. IPv4 length & R_Key & 65-bit bounds; descriptor decode; payload
-beat count / TLAST / TKEEP and bytes for whole frames).
+beat count / TLAST / TKEEP and bytes for whole frames), and that every
+descriptor it emits is ≤ 65475 B for any input — the bound the DMA's 11-bit
+beat / 7-bit burst counters are sized to (the DMA proves them equal to 32-bit
+reference counts across that range).
 Every cover is reachable.
 
 The RX-parser proof found two RTL bugs, both fixed: a bounds check that wrapped

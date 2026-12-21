@@ -7,6 +7,8 @@
 #   uet_rx_parser    framing, accept/status (65-bit bounds, IPv4 length check),
 #                    descriptor decode, payload beats / TKEEP / bytes (whole frames)
 #   uet_rx_parser_any  same parser, any frame: framing + truncated-frame abort
+#   uet_rx_parser_len  same parser, length unconstrained: every descriptor's
+#                    length <= MAX_PAYLOAD (the DMA's counter-width contract)
 #   uet_axi_dma_wr_data  same DMA, -D FV_DMA_DATA: exact WSTRB + payload byte
 #                    placement (one-hot payload, see uet_axi_dma_wr_props.svh)
 #
@@ -42,14 +44,15 @@ RTL     := $(REPO)/rtl
 BUILD   := build
 
 JOBS    := uet_csr uet_pds_tracker uet_axi_dma_wr uet_axi_dma_wr_data uet_rx_parser \
-           uet_rx_parser_any
+           uet_rx_parser_any uet_rx_parser_len
 
 # A job proves module MOD_<job> (default: the job name) with harness
 # fv_<MOD>.sv; DEFS_<job> adds read_verilog defines, CHPARAM_<job> a chparam.
 MOD_uet_axi_dma_wr_data    := uet_axi_dma_wr
 # DMA longest descriptor: the largest legal payload, 65475 B (16-bit IPv4 total
-# length - 60), for control, so the counter-width deadness asserts hold across
-# the whole legal input range; data job stays at 256 B (free payload values).
+# length - 60), for control: the 11-bit beat counters are proved equal to the
+# 32-bit reference counts across the whole contract range (length <=
+# MAX_PAYLOAD); data job stays at 256 B (free payload values).
 DEFS_uet_axi_dma_wr        := -D FV_DMA_MAXLEN=65475
 DEFS_uet_axi_dma_wr_data   := -D FV_DMA_DATA -D FV_DMA_MAXLEN=256
 mod = $(or $(MOD_$(1)),$(1))
@@ -65,6 +68,12 @@ DEFS_uet_rx_parser          := -D FV_RX_WELLFORMED
 # the truncated-frame abort; payload bytes are checked by uet_rx_parser.
 MOD_uet_rx_parser_any       := uet_rx_parser
 SMTOPTS_uet_rx_parser_any   := --noincr
+# Same parser, only the in-RTL length-bound assert, no length assumption: any
+# frame, any ses.length / IPv4 total length. The DMA's 11-bit beat counters
+# rely on this bound (uet_axi_dma_wr contract).
+MOD_uet_rx_parser_len       := uet_rx_parser
+DEFS_uet_rx_parser_len      := -D FV_RX_LENONLY
+SMTOPTS_uet_rx_parser_len   := --noincr
 
 CHPARAM_uet_pds_tracker    := chparam -set FV_WIN $(FV_WIN) fv_uet_pds_tracker;
 
@@ -86,6 +95,9 @@ DEPTH_COV_uet_rx_parser    := 8
 DEPTH_BMC_uet_rx_parser_any := 8
 DEPTH_IND_uet_rx_parser_any := 3
 DEPTH_COV_uet_rx_parser_any := 8
+DEPTH_BMC_uet_rx_parser_len := 8
+DEPTH_IND_uet_rx_parser_len := 2
+DEPTH_COV_uet_rx_parser_len := 6
 
 .PHONY: all bmc prove cover clean $(addprefix bmc-,$(JOBS)) \
         $(addprefix prove-,$(JOBS)) $(addprefix cover-,$(JOBS))

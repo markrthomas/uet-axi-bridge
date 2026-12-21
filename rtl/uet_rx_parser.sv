@@ -303,8 +303,17 @@ module uet_rx_parser
   assign _unused = &{1'b0, win, s_axis_rx_tkeep, dprev};
 
 `ifdef FORMAL
+  // DMA contract (uet_axi_dma_wr): every descriptor's length <= MAX_PAYLOAD.
+  // Follows from len_ok (16-bit IPv4 total length == 60 + length). Proved with
+  // the length unconstrained in job uet_rx_parser_len.
+  always @(*) if (rst_n && m_desc_valid) assert (m_desc.length <= MAX_PAYLOAD);
+`ifdef FV_RX_LENONLY
+  // the bound is tight: a descriptor of exactly MAX_PAYLOAD is reachable
+  always @(*) if (rst_n) cover (m_desc_valid && m_desc.length == MAX_PAYLOAD);
+`else
   // framing, accept / status, descriptor and payload properties; see the file
   `include "uet_rx_parser_props.svh"
+`endif
 `endif
 
 endmodule
