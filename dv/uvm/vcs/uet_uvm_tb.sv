@@ -211,7 +211,7 @@ package uet_tb_pkg;
 
     function void build(output bytes_t f);
       bit [15:0] il = 16'(60 + int'(len) + ip_delta);
-      bit [15:0] dport = (kind == PK_NOTUET) ? 16'h4EEF : 16'h4EEE;
+      bit [15:0] dport = (kind == PK_NOTUET) ? 16'h12BA : 16'h12B9;  // 0x12B9 = 4793 UET
       bit [31:0] rk = (kind == PK_BAD_RKEY) ? rkey ^ 32'h1 : rkey;
       byte unsigned h[HDR] = '{default: 8'h00};
       for (int i = 0; i < 6; i++) begin
@@ -739,7 +739,7 @@ package uet_tb_pkg;
       rkey  = {h[54], h[55], h[56], h[57]};
       off   = {h[58], h[59], h[60], h[61], h[62], h[63], h[64], h[65]};
       len   = {h[66], h[67], h[68], h[69]};
-      fmt = ({h[12], h[13]} == 16'h0800) && (h[23] == 8'h11) && ({h[36], h[37]} == 16'h4EEE) &&
+      fmt = ({h[12], h[13]} == 16'h0800) && (h[23] == 8'h11) && ({h[36], h[37]} == 16'h12B9) &&
             (h[42] == 8'h12) && (h[50] == 8'h01) && ({17'd0, iplen} == {1'b0, len} + 33'd60);
       if (!fmt)                 begin decide(D_FORMAT); return; end
       if (rkey != cfg.rkey)     begin decide(D_RKEY); err_rkey = 1; return; end

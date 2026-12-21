@@ -314,7 +314,7 @@ static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
   p[14] = 0x45; p[22] = 64; p[23] = 0x11;                    // IPv4 ver/ttl/proto
   be(16, 60u + (uint32_t)length, 2);                        // IPv4 total length
   be(26, ip_src, 4); be(30, ip_dst, 4);
-  be(34, udp_sport, 2); be(36, 0x4EEE, 2);                   // UDP ports
+  be(34, udp_sport, 2); be(36, 0x12B9, 2);                   // UDP ports (0x12B9 = 4793)
   p[42] = 0x12; p[43] = 0;                                   // PDS ctl/flags
   be(44, psn, 2);                                            // PSN
   p[50] = 0x01; p[51] = 0x03;                                // SES opcode/flags

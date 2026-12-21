@@ -288,16 +288,29 @@ the wire; the DMA proves it never uses the excess bits.
 
 ## 5. Open points
 
-- **Aborted packets may leave partial writes** inside their own target range
-  (the bytes the short frame did carry, plus zero-strobe beats that write
-  nothing). RDMA-Write semantics allow it (the buffer is undefined until the
-  ACK) and the retransmission overwrites it. A store-and-forward design would
-  avoid it at the cost of a packet buffer.
+- **`UET_UDP_PORT`** — *resolved.* Set to `0x12B9` (4793), the IANA-registered
+  "uet" UDP destination port (assignee: Ultra Ethernet Consortium, registered
+  2025-06-16; RoCEv2 is 4791 for contrast). The parser, the formal env, both
+  UVM environments, the cocotb BFM and the Verilator coverage harness all use
+  it; the two UVM "not-UET" rejection cases use `0x12BA` (one off, still a
+  format reject).
+
+- **PSN width** — *settled at 16-bit on the wire for v1* (scoreboard window
+  256). A 16-bit PSN gives a 65536-sequence space against a 256-entry window —
+  ample headroom for single-PDC v1 — and the 256-bit SACK already supersets the
+  spec's 64-bit one. Matching the exact UEC on-wire PSN field width (not stated
+  in the public secondary sources) is a deliberate vNext redesign, not a tweak:
+  it would shift every header byte offset after the PSN field and ripple through
+  all six modules, both UVM envs, the four formal jobs and the golden models.
+
+- **Aborted packets may leave partial writes** — *by design, no action.* The
+  bytes a short frame carried (plus zero-strobe beats that write nothing) may
+  sit in the target range. RDMA-Write semantics allow it (the buffer is
+  undefined until the ACK) and the retransmission overwrites it. A
+  store-and-forward design would avoid it at the cost of a packet buffer.
 
 - **UET header layout** is a documented v1 subset modeled on the public UET
   structure (PDS precedes SES; per-packet PSN; SES carries opcode / msg-id /
   rkey / offset / length). The exact UEC 1.0/1.1 bit layout is behind the
   consortium's terms; see `docs/register_map.md` for exactly what is modeled.
-- **`UET_UDP_PORT`** (`0x4EEE`) is a placeholder; set to the real assigned port
-  when adopting against the spec.
-- **PSN width** is 16-bit on the wire in v1 (scoreboard window 256).
+  Nothing further is actionable without the specification itself.
