@@ -33,6 +33,7 @@
 #include <map>
 #include <vector>
 #include <deque>
+#include <string>
 
 // ---- CSR offsets (mirror rtl/uet_pkg.sv) ------------------------------------
 static const uint16_t CSR_CTRL = 0x00, CSR_STATUS = 0x04, CSR_MR_BASE_LO = 0x08,
@@ -63,6 +64,8 @@ static int burst_count = 0;
 static int ack_count = 0;
 static std::vector<uint16_t> ack_cums;
 static int fail = 0;
+static uint64_t cyc = 0;                 // clock cycles since start
+static std::vector<uint64_t> ack_t;      // cycle of each ACK handshake
 
 static void check(bool ok, const char* what) {
   if (!ok) { fprintf(stderr, "CHECK FAILED: %s\n", what); fail = 1; }
@@ -89,6 +92,9 @@ struct MemSlave {
   bool stall_aw = false;      // random awready + B delay (reaches the DMA wait states)
   uint32_t lfsr = 0xACE1u;
   uint32_t bdly = 0, nb = 0;
+  int blat = -1;              // >= 0: fixed write-response latency (perf mode)
+  bool record = true;         // keep written bytes in `mem` (off in perf mode)
+  uint64_t wbeats = 0;        // W beats accepted
   uint32_t step() { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); return lfsr; }
 
   void drive() {
@@ -119,10 +125,15 @@ struct MemSlave {
       case DATA:
         if (dut->m_axi_wvalid && dut->m_axi_wready) {
           uint64_t ws = dut->m_axi_wstrb;
-          for (int L = 0; L < 64; L++)
-            if ((ws >> L) & 1) mem[aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
+          wbeats++;
+          if (record)
+            for (int L = 0; L < 64; L++)
+              if ((ws >> L) & 1) mem[aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
           if (beat == awlen) check(dut->m_axi_wlast, "wlast not set on final beat");
-          if (beat == awlen) { st = RESP; bdly = stall_aw ? (step() & 3) : 0; }
+          if (beat == awlen) {
+            st = RESP;
+            bdly = blat >= 0 ? (uint32_t)blat : stall_aw ? (step() & 3) : 0;
+          }
           else beat++;
         }
         break;
@@ -147,7 +158,7 @@ struct TxSink {
     if (dut->m_axis_tx_tvalid && dut->m_axis_tx_tready) {
       uint16_t cum = (wide_byte(dut->m_axis_tx_tdata, 44) << 8) |
                      wide_byte(dut->m_axis_tx_tdata, 45);
-      ack_cums.push_back(cum); ack_count++;
+      ack_cums.push_back(cum); ack_count++; ack_t.push_back(cyc);
     }
   }
 };
@@ -269,6 +280,7 @@ static void tick() {
   // 4. the CSR's slave outputs are registered, so sample them after the edge
   axil.sample();
   ctx->timeInc(1);
+  cyc++;
 }
 
 // blocking helpers (service every interface while waiting)
@@ -326,6 +338,63 @@ static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
 }
 
 // ===========================================================================
+// Throughput study (+perf): payload bytes per clock at the bridge, swept over
+// payload length x start lane x AXI write-response (B) latency. Each point
+// streams N back-to-back in-order packets into a contiguous buffer, with RX
+// TVALID, AWREADY, WREADY and TX TREADY always high, and times the ACKs
+// (one per commit, i.e. after the packet's last B). Steady-state throughput =
+// payload of packets 2..N / cycles between the first and last ACK.
+// Ceilings reported with it: the RX link (one 64 B beat per cycle carrying a
+// 74 B header + payload) and the single-outstanding DMA model in
+// dv/verilator/perf_report.py. Writes perf.csv; numbers only, no pass/fail
+// beyond "every packet committed".
+static void csr_config(uint64_t base, uint32_t len, uint16_t psn0) {
+  axil_write(CSR_MR_BASE_LO, (uint32_t)(base & 0xFFFFFFFF));
+  axil_write(CSR_MR_BASE_HI, (uint32_t)(base >> 32));
+  axil_write(CSR_MR_LEN, len);
+  axil_write(CSR_MR_RKEY, RKEY);
+  axil_write(CSR_BASE_PSN, psn0);
+  axil_write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET);
+  for (int i = 0; i < 4; i++) tick();
+}
+
+static int run_perf() {
+  const int lens[]  = {1, 64, 256, 1024, 4096, 9000, 65475};
+  const int lanes[] = {0, 32};
+  const int blats[] = {0, 4, 16, 64, 128};
+  FILE* f = fopen("perf.csv", "w");
+  fprintf(f, "len,lane,blat,npkt,cycles,bytes,bytes_per_cycle,bursts_per_pkt,wbeats_per_pkt\n");
+  memslv.record = false;
+  for (int len : lens) for (int lane : lanes) for (int blat : blats) {
+    if (len == 1 && lane) continue;
+    int n = 262144 / (len < 64 ? 64 : len);
+    if (n < 12) n = 12;
+    if (n > 200) n = 200;                     // PSN window is 256
+    csr_config(MR_BASE, 0xFFFFF000u, 0);
+    memslv.blat = blat;
+    ack_count = 0; ack_t.clear(); ack_cums.clear();
+    int b0 = burst_count; uint64_t w0 = memslv.wbeats;
+    uint64_t stride = ((uint64_t)len + 63) & ~63ull;
+    for (int i = 0; i < n; i++)
+      rx.push_packet(build_write((uint16_t)i, RKEY, lane + i * stride, len));
+    for (uint64_t g = 0; ack_count < n && g < 50000000ull; g++) tick();
+    drain(20000);
+    if (ack_count != n || ack_cums.back() != (uint16_t)n) {
+      fprintf(stderr, "perf: len %d lane %d blat %d: %d/%d ACKs\n", len, lane, blat, ack_count, n);
+      fail = 1; continue;
+    }
+    uint64_t dc = ack_t[n - 1] - ack_t[0];
+    double bpc = (double)(n - 1) * len / (double)dc;
+    fprintf(f, "%d,%d,%d,%d,%llu,%llu,%.4f,%.3f,%.3f\n", len, lane, blat, n,
+            (unsigned long long)dc, (unsigned long long)(n - 1) * len, bpc,
+            (double)(burst_count - b0) / n, (double)(memslv.wbeats - w0) / n);
+    printf("perf: len %5d lane %2d blat %3d  %7.2f B/cycle\n", len, lane, blat, bpc);
+  }
+  fclose(f);
+  printf("perf: wrote perf.csv, result=%s\n", fail ? "FAIL" : "PASS");
+  return fail;
+}
+
 int main(int argc, char** argv) {
   ctx = new VerilatedContext;
   ctx->commandArgs(argc, argv);
@@ -344,6 +413,15 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 8; i++) tick();
   dut->rst_n = 1;
   for (int i = 0; i < 2; i++) tick();
+
+  bool perf = false;
+  for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "+perf") perf = true;
+  if (perf) {
+    int r = run_perf();
+    dut->final();
+    delete dut; delete ctx;
+    return r;
+  }
 
   // ---- CSR smoke: ID + defaults + RW readback + soft reset latch ------------
   check(axil_read(CSR_ID) == 0x55455401u, "ID register");

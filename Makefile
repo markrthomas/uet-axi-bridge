@@ -23,7 +23,7 @@ RTL_SRCS := $(RTL_DIR)/uet_pkg.sv $(RTL_DIR)/uet_csr.sv \
             $(RTL_DIR)/uet_axi_bridge.sv
 
 .PHONY: default help lint sim regress coverage formal stress ci cocotb clean \
-        waves wave-check-all trace uvm uvm-vcs uvm-vcs-vlt
+        waves wave-check-all trace perf uvm uvm-vcs uvm-vcs-vlt
 
 default: help
 
@@ -45,6 +45,7 @@ help:
 	@echo "             (<t>: $(WAVE_TESTS))"
 	@echo "  wave-check-all  dump + check every session (no GUI; part of ci)"
 	@echo "  trace      Verilator harness with an FST trace -> dv/verilator/trace.fst"
+	@echo "  perf       throughput sweep (length x lane x B latency) vs the DMA model -> dv/verilator/perf.csv"
 	@echo "  metrics    dv-swarm-kit: run+time the gate, parse artifacts -> metrics/metrics.db"
 	@echo "  dashboard  render metrics/metrics.db -> metrics/dashboard.html (not on the gate)"
 	@echo "  clean      remove build artifacts"
@@ -109,6 +110,11 @@ wave-check-all:
 
 # Verilator harness (dv/verilator/sim_main.cpp) with an FST trace of everything
 # it drives — the directed + OOO + random replay `make coverage` runs.
+# throughput study (docs/THROUGHPUT.md): optimized harness build, +perf sweep,
+# perf_report.py checks every point against the single-outstanding DMA model
+perf:
+	$(MAKE) -C dv/verilator perf
+
 trace:
 	$(MAKE) -C dv/verilator trace
 	python3 dv/waves/wave_check.py check vlt dv/verilator/trace.fst
