@@ -57,7 +57,7 @@ package uet_uvm_pkg;
     function void randomize_bp();
       rx_valid_pct = urand(40, 100); aw_ready_pct = urand(30, 100);
       w_ready_pct  = urand(30, 100); tx_ready_pct = urand(20, 100);
-      b_delay_max  = urand(0, 12);
+      b_delay_max  = urand(0, 48);   // long enough to keep every DMA slot busy
     endfunction
   endclass
 
@@ -300,6 +300,7 @@ package uet_uvm_pkg;
     virtual uet_bus_if vif;
     uet_cfg cfg;
     uvm_analysis_port #(wr_beat) beat_ap;
+    int max_inflight;                  // most bursts seen in flight at once
     int unsigned n_bursts, n_split4k, n_beats, n_zero_strb;
     function new(string name, uvm_component parent);
       super.new(name, parent);
@@ -313,6 +314,8 @@ package uet_uvm_pkg;
       bit [63:0] q_addr[$];
       bit [7:0]  q_len[$];
       int unsigned b_owed = 0, b_wait = 0, wbeat = 0;
+      longint unsigned mcyc = 0;       // clock cycle just sampled
+      longint unsigned bdue[$];        // fixed latency: cycle each owed B is due
       bit [63:0] last_end = '1;
       // AXI: a VALID channel that was not accepted holds VALID and its payload
       bit        aw_stall = 0, w_stall = 0;
@@ -321,9 +324,10 @@ package uet_uvm_pkg;
       vif.awready <= 0; vif.wready <= 0; vif.bvalid <= 0; vif.bresp <= 2'b00;
       forever begin
         @(posedge vif.clk);
+        mcyc++;
         if (!vif.rst_n) begin
           vif.awready <= 0; vif.wready <= 0; vif.bvalid <= 0;
-          q_addr.delete(); q_len.delete(); b_owed = 0; wbeat = 0;
+          q_addr.delete(); q_len.delete(); b_owed = 0; wbeat = 0; bdue.delete();
           aw_stall = 0; w_stall = 0;
           continue;
         end
@@ -362,15 +366,22 @@ package uet_uvm_pkg;
               void'(q_addr.pop_front()); void'(q_len.pop_front());
               wbeat = 0;
               b_owed++;
-              if (cfg.b_delay_fixed >= 0) b_wait = cfg.b_delay_fixed;
+              if (cfg.b_delay_fixed >= 0) bdue.push_back(mcyc + 1 + longint'(cfg.b_delay_fixed));
             end else wbeat++;
           end
         end
-        // ---- B
-        if (vif.bvalid && vif.bready) begin
+        // bursts in flight: AW accepted, B not yet returned
+        if (int'(q_addr.size() + b_owed) > max_inflight) max_inflight = q_addr.size() + b_owed;
+        // ---- B (in order: one AXI ID)
+        if (cfg.b_delay_fixed >= 0) begin
+          // each B exactly b_delay_fixed cycles after its burst's last W beat,
+          // back to back when due (throughput test)
+          if (vif.bvalid && vif.bready) begin b_owed--; void'(bdue.pop_front()); end
+          vif.bvalid <= (bdue.size() != 0 && bdue[0] <= mcyc + 1);
+        end else if (vif.bvalid && vif.bready) begin
           vif.bvalid <= 0;
           b_owed--;
-          if (cfg.b_delay_fixed < 0) b_wait = urand(0, cfg.b_delay_max);
+          b_wait = urand(0, cfg.b_delay_max);
         end else if (!vif.bvalid && b_owed > 0) begin
           if (b_wait == 0) vif.bvalid <= 1; else b_wait--;
         end
@@ -637,6 +648,7 @@ package uet_uvm_pkg;
       tx.ack_ap.connect(sb.ack_imp);
     endfunction
     function void extract_phase(uvm_phase phase);
+      sb.cov["axi_max_bursts_in_flight"] = mem.max_inflight;
       sb.cov["axi_bursts"]       = mem.n_bursts;
       sb.cov["axi_4k_or_64beat_splits"] = mem.n_split4k;
       sb.cov["axi_zero_strb_beats"] = mem.n_zero_strb;
@@ -874,17 +886,21 @@ package uet_uvm_pkg;
   // at lane +PERF_LANE (0) into a contiguous buffer, no back-pressure, every B
   // exactly +PERF_BLAT cycles (16) after its burst's last W. Measures payload
   // bytes per clock between the first and last ACK and checks it against the
-  // single-outstanding DMA model of dv/verilator/perf_report.py, computed here
-  // from the address arithmetic: per packet, W beats + bursts * (2 + L) + 3.
+  // DMA timing model of dv/verilator/perf_report.py (same recurrence, written
+  // out here over the same burst sequence), for the DMA_OUTSTANDING tb_top
+  // built: fails more than 2 % off.
   class uet_perf_test extends uet_base_test;
     `uvm_component_utils(uet_perf_test)
     int unsigned plen = 4096, lane = 0, npkt = 40;
     int          blat = 16;
+    int          nout = 1;
     function new(string name, uvm_component parent); super.new(name, parent); endfunction
     virtual function void configure();
       void'($value$plusargs("PERF_LEN=%d", plen));
       void'($value$plusargs("PERF_LANE=%d", lane));
       void'($value$plusargs("PERF_BLAT=%d", blat));
+      if (!uvm_config_db#(int)::get(this, "", "dma_outstanding", nout))
+        `uvm_fatal("PERF", "tb_top did not publish dma_outstanding")
       cfg.mr_len = 32'h0100_0000;              // 16 MiB
       cfg.b_delay_fixed = blat;
     endfunction
@@ -892,28 +908,60 @@ package uet_uvm_pkg;
       s.n = npkt; s.fixed_len = plen; s.lane = lane; s.next_off = 0;
       s.w[PK_GOOD] = 1;
     endfunction
+
+    // timing recurrence (see perf_report.py): AW of burst k waits for the issue
+    // side (previous burst's W beats, +3 between packets) and for a slot (the
+    // B of burst k-N); B = last W + 1 + latency, the final burst's entry one
+    // S_FIN clock later, in order, one per clock
+    function real model_bpc();
+      longint stride = (longint'(plen) + 63) / 64 * 64;
+      longint bq[$];
+      longint t_issue = 0, first_done = 0, last_done = 0;
+      int k = 0;
+      for (int i = 0; i < int'(npkt); i++) begin
+        longint off = longint'(lane) + longint'(i) * stride;
+        longint start = off - off % 64;
+        longint tot = (off + longint'(plen) + 63) / 64 - off / 64;
+        longint g = 0;
+        while (g < tot) begin
+          longint a = start + 64 * g, b, at, lw, bt;
+          bit fin;
+          b = (4096 - a % 4096) / 64;
+          if (tot - g < b) b = tot - g;
+          if (b > 64) b = 64;
+          g += b; fin = (g >= tot);
+          at = t_issue;
+          if (k >= nout && bq[k - nout] + 1 > at) at = bq[k - nout] + 1;
+          lw = at + b;
+          bt = lw + 1 + longint'(blat);
+          if (fin && lw + 2 > bt) bt = lw + 2;
+          if (k > 0 && bq[k - 1] + 1 > bt) bt = bq[k - 1] + 1;
+          bq.push_back(bt); k++;
+          if (fin) begin
+            if (i == 0) first_done = bt;
+            if (i == int'(npkt) - 1) last_done = bt;
+            t_issue = lw + 4;
+          end else t_issue = lw + 1;
+        end
+      end
+      return real'(npkt - 1) * real'(plen) / real'(last_done - first_done);
+    endfunction
+
     function void check_phase(uvm_phase phase);
-      longint unsigned stride = (longint'(plen) + 63) / 64 * 64, dc;
-      real model_cyc = 0, meas, model;
+      longint unsigned dc;
+      real meas, model;
       super.check_phase(phase);
       if (env.sb.acks.size() != npkt) begin
         `uvm_error("PERF", $sformatf("%0d ACKs, expected one per packet (%0d)", env.sb.acks.size(), npkt))
         return;
       end
-      // packets 2..npkt complete between the first and the last ACK
-      for (int i = 1; i < int'(npkt); i++) begin
-        longint unsigned st = longint'(lane) + longint'(i) * stride, en = st + longint'(plen);
-        longint unsigned beats  = (en + 63) / 64 - st / 64;
-        longint unsigned bursts = (en - 1) / 4096 - st / 4096 + 1;   // 64-beat bursts = 4 KB pages
-        model_cyc += real'(beats) + real'(bursts) * real'(2 + blat) + 3.0;
-      end
       dc    = env.sb.acks[npkt - 1].cyc - env.sb.acks[0].cyc;
       meas  = real'(npkt - 1) * real'(plen) / real'(dc);
-      model = real'(npkt - 1) * real'(plen) / model_cyc;
-      `uvm_info("PERF", $sformatf("len %0d lane %0d B-latency %0d: measured %0.2f B/clk, model %0.2f B/clk (%0d packets)",
-                plen, lane, blat, meas, model, npkt), UVM_LOW)
+      model = model_bpc();
+      `uvm_info("PERF", $sformatf("len %0d lane %0d B-latency %0d, %0d outstanding: measured %0.2f B/clk, model %0.2f B/clk (%0d packets)",
+                plen, lane, blat, nout, meas, model, npkt), UVM_LOW)
       if (meas < model * 0.98 || meas > model * 1.02)
-        `uvm_error("PERF", "throughput is more than 2% off the single-outstanding DMA model")
+        `uvm_error("PERF", "throughput is more than 2% off the DMA timing model")
     endfunction
   endclass
 

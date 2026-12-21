@@ -2,7 +2,8 @@
 // uet_axi_bridge.sv — top-level structural wrapper.
 //
 // v1 wiring: CSR block (uet_csr) -> RX header parser (uet_rx_parser) ->
-// AXI4-MM write engine (uet_axi_dma_wr) -> PSN scoreboard (uet_pds_tracker,
+// AXI4-MM write engine (uet_axi_dma_wr, DMA_OUTSTANDING bursts in flight) ->
+// PSN scoreboard (uet_pds_tracker,
 // WIN = PSN_WIN) -> TX ACK framer (uet_tx_framer).
 //
 // Research/DV model, NOT a compliant UET or AXI implementation.
@@ -12,7 +13,10 @@
 module uet_axi_bridge #(
     parameter int DATA_W = 512,
     parameter int ADDR_W = 64,
-    parameter int KEEP_W = DATA_W/8
+    parameter int KEEP_W = DATA_W/8,
+    // AXI write bursts the DMA keeps in flight (1 = wait for each B before
+    // the next AW); see docs/THROUGHPUT.md
+    parameter int DMA_OUTSTANDING = 4
 ) (
     input  logic                clk,
     input  logic                rst_n,
@@ -79,7 +83,7 @@ module uet_axi_bridge #(
   uet_pkg::wr_desc_t             rx_desc;
   logic                          rx_desc_valid;
   logic [8*uet_pkg::OUTER_LEN-1:0] rx_outer;
-  logic                          dma_busy;
+  logic                          dma_busy, dma_issue_busy;
   logic [DATA_W-1:0]             pl_tdata;
   logic [KEEP_W-1:0]             pl_tkeep;
   logic                          pl_tvalid, pl_tready, pl_tlast, pl_abort;
@@ -130,7 +134,7 @@ module uet_axi_bridge #(
     .clk              (clk),
     .rst_n            (rst_n),
     .enable           (cfg_enable),
-    .dma_busy         (dma_busy),
+    .dma_busy         (dma_issue_busy),  // admit the next packet once the DMA issue side is free
     .cfg_mr_base      (cfg_mr_base),
     .cfg_mr_len       (cfg_mr_len),
     .cfg_mr_rkey      (cfg_mr_rkey),
@@ -158,11 +162,12 @@ module uet_axi_bridge #(
   // ACTIVE reflects a packet in the parser or a write still in flight
   assign sts_busy = rx_busy | dma_busy;
 
-  uet_axi_dma_wr u_dma (
+  uet_axi_dma_wr #(.MAX_OUT(DMA_OUTSTANDING)) u_dma (
     .clk           (clk),
     .rst_n         (rst_n),
     .s_desc        (rx_desc),
     .s_desc_valid  (rx_desc_valid),
+    .issue_busy    (dma_issue_busy),
     .busy          (dma_busy),
     .s_pl_tdata    (pl_tdata),
     .s_pl_tkeep    (pl_tkeep),
@@ -170,6 +175,7 @@ module uet_axi_bridge #(
     .s_pl_tready   (pl_tready),
     .s_pl_tlast    (pl_tlast),
     .pl_abort      (pl_abort),
+    .frame_open    (rx_busy),
     .m_axi_awaddr  (m_axi_awaddr),
     .m_axi_awlen   (m_axi_awlen),
     .m_axi_awsize  (m_axi_awsize),

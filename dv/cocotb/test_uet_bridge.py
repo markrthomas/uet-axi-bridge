@@ -13,7 +13,7 @@ from cocotb.triggers import ClockCycles, RisingEdge
 
 from bfm import (AxiLiteMaster, AxisRxDriver, AxiMemSlave, build_uet_write,
                  CSR_CTRL, CSR_STATUS, CSR_MR_BASE_LO, CSR_MR_BASE_HI,
-                 CSR_MR_LEN, CSR_MR_RKEY, CSR_BASE_PSN, CSR_RX_PKT_CNT, CSR_ID,
+                 CSR_MR_LEN, CSR_MR_RKEY, CSR_BASE_PSN, CSR_RX_PKT_CNT, CSR_ID, CSR_COMMIT_CNT,
                  UET_ID_VALUE, STS_RKEY_ERR, STS_BOUNDS_ERR,
                  CTRL_ENABLE, CTRL_SOFT_RESET)
 
@@ -269,6 +269,12 @@ async def test_write_4k_split(dut):
     await rx.send(build_uet_write(psn=3, rkey=RKEY, offset=off, payload=p))
     await wait_mem(dut, mem, MR_BASE + off, p)
     assert len(mem.bursts) >= 2, f"expected a 4 KB split, saw bursts={mem.bursts}"
+    # the data landing is not the commit: that follows the last burst's B
+    for _ in range(200):
+        if await axil.read(CSR_COMMIT_CNT) == 1:
+            break
+    else:
+        raise AssertionError("4 KB-split packet written but never committed")
     dut._log.info("4 KB-split placement test OK (bursts=%d)", len(mem.bursts))
 
 

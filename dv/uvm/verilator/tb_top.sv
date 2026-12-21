@@ -15,7 +15,11 @@ module tb_top;
 
   uet_bus_if bus (clk);
 
-  uet_axi_bridge dut (
+  // AXI write bursts the DMA keeps in flight (the bridge's DMA_OUTSTANDING);
+  // published to the tests through the config_db
+  localparam int DMA_OUT = 4;
+
+  uet_axi_bridge #(.DMA_OUTSTANDING(DMA_OUT)) dut (
     .clk(clk), .rst_n(bus.rst_n),
     .s_axis_rx_tdata(bus.rx_tdata), .s_axis_rx_tkeep(bus.rx_tkeep),
     .s_axis_rx_tvalid(bus.rx_tvalid), .s_axis_rx_tready(bus.rx_tready),
@@ -46,6 +50,7 @@ module tb_top;
 
   initial begin
     uvm_config_db#(virtual uet_bus_if)::set(null, "*", "vif", bus);
+    uvm_config_db#(int)::set(null, "*", "dma_outstanding", DMA_OUT);
     run_test();
   end
 

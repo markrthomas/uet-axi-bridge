@@ -5,6 +5,7 @@ signals are driven on the falling edge so the DUT samples clean values on the
 next rising edge; handshakes are observed on the rising edge.
 """
 
+import collections
 import random
 
 import cocotb
@@ -148,6 +149,7 @@ class AxiMemSlave:
         self.dut = dut
         self.mem = {}
         self.bursts = []            # (awaddr, awlen)
+        self.b_owed = 0             # bursts past WLAST whose B is not yet sent
         self.bp = backpressure
         self.rnd = random.Random(seed)
 
@@ -172,40 +174,59 @@ class AxiMemSlave:
                 d.m_axi_wready.value = 1
 
     async def run(self):
+        """AW, W and B as independent channels: every accepted AW is queued
+        (the DMA may have several bursts in flight), W beats fill the oldest
+        queued burst, and each completed burst owes one B, returned in order."""
         d = self.dut
         cocotb.start_soon(self._ready_driver())
+        cocotb.start_soon(self._b_driver())
+        aw_q = collections.deque()
+        k = 0
         while True:
             await RisingEdge(d.clk)
-            if not (d.m_axi_awvalid.value == 1 and d.m_axi_awready.value == 1):
-                continue
-            awaddr = int(d.m_axi_awaddr.value)
-            awlen = int(d.m_axi_awlen.value)
-            self.bursts.append((awaddr, awlen))
-            aligned = awaddr - (awaddr % BEAT_BYTES)
-            first_page = aligned & ~0xFFF
-            last_page = (aligned + awlen * BEAT_BYTES) & ~0xFFF
-            assert first_page == last_page, \
-                f"burst awaddr=0x{awaddr:X} awlen={awlen} crosses a 4 KB boundary"
-            k = 0
-            while k <= awlen:
-                await RisingEdge(d.clk)
-                if d.m_axi_wvalid.value == 1 and d.m_axi_wready.value == 1:
-                    wdata = int(d.m_axi_wdata.value)
-                    wstrb = int(d.m_axi_wstrb.value)
-                    for L in range(BEAT_BYTES):
-                        if (wstrb >> L) & 1:
-                            self.mem[aligned + BEAT_BYTES * k + L] = (wdata >> (8 * L)) & 0xFF
-                    if k == awlen:
-                        assert d.m_axi_wlast.value == 1, "wlast not set on final beat"
+            if d.m_axi_awvalid.value == 1 and d.m_axi_awready.value == 1:
+                awaddr = int(d.m_axi_awaddr.value)
+                awlen = int(d.m_axi_awlen.value)
+                self.bursts.append((awaddr, awlen))
+                aligned = awaddr - (awaddr % BEAT_BYTES)
+                first_page = aligned & ~0xFFF
+                last_page = (aligned + awlen * BEAT_BYTES) & ~0xFFF
+                assert first_page == last_page, \
+                    f"burst awaddr=0x{awaddr:X} awlen={awlen} crosses a 4 KB boundary"
+                aw_q.append((aligned, awlen))
+            if d.m_axi_wvalid.value == 1 and d.m_axi_wready.value == 1:
+                assert aw_q, "W beat with no burst open"
+                aligned, awlen = aw_q[0]
+                wdata = int(d.m_axi_wdata.value)
+                wstrb = int(d.m_axi_wstrb.value)
+                for L in range(BEAT_BYTES):
+                    if (wstrb >> L) & 1:
+                        self.mem[aligned + BEAT_BYTES * k + L] = (wdata >> (8 * L)) & 0xFF
+                assert (d.m_axi_wlast.value == 1) == (k == awlen), \
+                    f"wlast {int(d.m_axi_wlast.value)} on beat {k} of awlen {awlen}"
+                if k == awlen:
+                    aw_q.popleft()
+                    self.b_owed += 1
+                    k = 0
+                else:
                     k += 1
-            d.m_axi_bvalid.value = 1
-            d.m_axi_bresp.value = 0
-            while True:
-                await RisingEdge(d.clk)
-                if d.m_axi_bready.value == 1:
-                    break
+
+    async def _b_driver(self):
+        d = self.dut
+        while True:
             await FallingEdge(d.clk)
-            d.m_axi_bvalid.value = 0
+            if d.m_axi_bvalid.value == 1:
+                continue                      # handshake sampled on the rising edge
+            if self.b_owed:
+                d.m_axi_bvalid.value = 1
+                d.m_axi_bresp.value = 0
+                while True:
+                    await RisingEdge(d.clk)
+                    if d.m_axi_bready.value == 1:
+                        break
+                self.b_owed -= 1
+                await FallingEdge(d.clk)
+                d.m_axi_bvalid.value = 0
 
 
 # ---- TX AXI4-Stream monitor (decodes ACK frames) ---------------------------

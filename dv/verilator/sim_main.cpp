@@ -85,63 +85,64 @@ static uint8_t wide_byte(const VlWide<16>& w, int k) {
 
 // ---- AXI4-MM slave FSM ------------------------------------------------------
 struct MemSlave {
-  enum { IDLE, DATA, RESP } st = IDLE;
-  uint64_t aligned = 0;
-  uint32_t awlen = 0, beat = 0;
+  // AXI4 slave with independent channels: every accepted AW is queued (the
+  // DMA may keep several bursts in flight), W beats fill the oldest queued
+  // burst, and each burst's B is due a set latency after its last W beat,
+  // returned in order (one AXI ID).
+  struct Burst { uint64_t aligned; uint32_t awlen; };
+  std::deque<Burst> awq;      // accepted AWs, W not finished
+  std::deque<uint64_t> bq;    // cycle each owed B may be presented
+  uint32_t beat = 0;
   bool throttle = false;      // random wready
   bool stall_aw = false;      // random awready + B delay (reaches the DMA wait states)
   uint32_t lfsr = 0xACE1u;
-  uint32_t bdly = 0, nb = 0;
+  uint32_t nb = 0;
   int blat = -1;              // >= 0: fixed write-response latency (perf mode)
   bool record = true;         // keep written bytes in `mem` (off in perf mode)
   uint64_t wbeats = 0;        // W beats accepted
+  size_t max_out = 0;         // most bursts seen in flight (AW accepted, B not)
   uint32_t step() { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); return lfsr; }
+  size_t in_flight() const { return awq.size() + bq.size(); }
 
   void drive() {
-    bool awr = (st == IDLE);
-    if (stall_aw && awr) awr = step() & 1;
+    bool awr = true;
+    if (stall_aw) awr = step() & 1;
     dut->m_axi_awready = awr;
-    // wready: high in DATA, optionally throttled to exercise the stall path
-    bool wr = (st == DATA);
-    if (throttle && wr) { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); wr = lfsr & 1; }
+    // wready: while a burst is open, optionally throttled (stall path)
+    bool wr = !awq.empty();
+    if (throttle && wr) wr = step() & 1;
     dut->m_axi_wready = wr;
-    dut->m_axi_bvalid = (st == RESP) && bdly == 0;
-    // the bridge ignores BRESP (documented); alternate it so the port toggles
-    dut->m_axi_bresp = (st == RESP) ? (nb & 3) : 0;   // OKAY/EXOKAY/SLVERR/DECERR
+    bool bv = !bq.empty() && bq.front() <= cyc;
+    dut->m_axi_bvalid = bv;
+    // the bridge ignores BRESP (documented); cycle it so the port toggles
+    dut->m_axi_bresp = bv ? (nb & 3) : 0;   // OKAY/EXOKAY/SLVERR/DECERR
   }
   void sample() {
-    switch (st) {
-      case IDLE:
-        if (dut->m_axi_awvalid && dut->m_axi_awready) {
-          uint64_t awaddr = dut->m_axi_awaddr;
-          awlen = dut->m_axi_awlen;
-          aligned = awaddr - (awaddr % 64);
-          uint64_t first = aligned & ~0xFFFull;
-          uint64_t last = (aligned + (uint64_t)awlen * 64) & ~0xFFFull;
-          check(first == last, "AXI burst crosses a 4 KB boundary");
-          beat = 0; burst_count++; st = DATA;
-        }
-        break;
-      case DATA:
-        if (dut->m_axi_wvalid && dut->m_axi_wready) {
-          uint64_t ws = dut->m_axi_wstrb;
-          wbeats++;
-          if (record)
-            for (int L = 0; L < 64; L++)
-              if ((ws >> L) & 1) mem[aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
-          if (beat == awlen) check(dut->m_axi_wlast, "wlast not set on final beat");
-          if (beat == awlen) {
-            st = RESP;
-            bdly = blat >= 0 ? (uint32_t)blat : stall_aw ? (step() & 3) : 0;
-          }
-          else beat++;
-        }
-        break;
-      case RESP:
-        if (bdly) bdly--;
-        else if (dut->m_axi_bready) { st = IDLE; nb++; }
-        break;
+    if (dut->m_axi_bvalid && dut->m_axi_bready) { bq.pop_front(); nb++; }
+    if (dut->m_axi_awvalid && dut->m_axi_awready) {
+      uint64_t awaddr = dut->m_axi_awaddr;
+      Burst b{awaddr - (awaddr % 64), (uint32_t)dut->m_axi_awlen};
+      uint64_t first = b.aligned & ~0xFFFull;
+      uint64_t last = (b.aligned + (uint64_t)b.awlen * 64) & ~0xFFFull;
+      check(first == last, "AXI burst crosses a 4 KB boundary");
+      awq.push_back(b); burst_count++;
     }
+    if (dut->m_axi_wvalid && dut->m_axi_wready) {
+      check(!awq.empty(), "W beat with no burst open");
+      const Burst& b = awq.front();
+      uint64_t ws = dut->m_axi_wstrb;
+      wbeats++;
+      if (record)
+        for (int L = 0; L < 64; L++)
+          if ((ws >> L) & 1) mem[b.aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
+      check(dut->m_axi_wlast == (beat == b.awlen), "wlast on the burst's last beat only");
+      if (beat == b.awlen) {
+        uint32_t d = blat >= 0 ? (uint32_t)blat : stall_aw ? (step() & 3) : 0;
+        bq.push_back(cyc + 1 + d);
+        awq.pop_front(); beat = 0;
+      } else beat++;
+    }
+    if (in_flight() > max_out) max_out = in_flight();
   }
 };
 
@@ -345,9 +346,9 @@ static std::vector<uint8_t> build_write(uint16_t psn, uint32_t rkey,
 // (one per commit, i.e. after the packet's last B). Steady-state throughput =
 // payload of packets 2..N / cycles between the first and last ACK.
 // Ceilings reported with it: the RX link (one 64 B beat per cycle carrying a
-// 74 B header + payload) and the single-outstanding DMA model in
+// 74 B header + payload) and the DMA timing model in
 // dv/verilator/perf_report.py. Writes perf.csv; numbers only, no pass/fail
-// beyond "every packet committed".
+// beyond "every packet committed" (the report checks the model).
 static void csr_config(uint64_t base, uint32_t len, uint16_t psn0) {
   axil_write(CSR_MR_BASE_LO, (uint32_t)(base & 0xFFFFFFFF));
   axil_write(CSR_MR_BASE_HI, (uint32_t)(base >> 32));
@@ -358,12 +359,20 @@ static void csr_config(uint64_t base, uint32_t len, uint16_t psn0) {
   for (int i = 0; i < 4; i++) tick();
 }
 
+static int perf_argc = 0;
+static char** perf_argv = nullptr;
+
 static int run_perf() {
   const int lens[]  = {1, 64, 256, 1024, 4096, 9000, 65475};
   const int lanes[] = {0, 32};
   const int blats[] = {0, 4, 16, 64, 128};
   FILE* f = fopen("perf.csv", "w");
-  fprintf(f, "len,lane,blat,npkt,cycles,bytes,bytes_per_cycle,bursts_per_pkt,wbeats_per_pkt\n");
+  // DMA_OUTSTANDING this binary was built with (make perf passes it twice:
+  // -GDMA_OUTSTANDING=N and +outstanding=N), recorded for the report's model
+  int nout = 0;
+  for (int i = 1; i < perf_argc; i++)
+    if (sscanf(perf_argv[i], "+outstanding=%d", &nout) == 1) break;
+  fprintf(f, "outstanding,len,lane,blat,npkt,cycles,bytes,bytes_per_cycle,bursts_per_pkt,wbeats_per_pkt,max_in_flight\n");
   memslv.record = false;
   for (int len : lens) for (int lane : lanes) for (int blat : blats) {
     if (len == 1 && lane) continue;
@@ -374,6 +383,7 @@ static int run_perf() {
     memslv.blat = blat;
     ack_count = 0; ack_t.clear(); ack_cums.clear();
     int b0 = burst_count; uint64_t w0 = memslv.wbeats;
+    memslv.max_out = 0;
     uint64_t stride = ((uint64_t)len + 63) & ~63ull;
     for (int i = 0; i < n; i++)
       rx.push_packet(build_write((uint16_t)i, RKEY, lane + i * stride, len));
@@ -385,9 +395,9 @@ static int run_perf() {
     }
     uint64_t dc = ack_t[n - 1] - ack_t[0];
     double bpc = (double)(n - 1) * len / (double)dc;
-    fprintf(f, "%d,%d,%d,%d,%llu,%llu,%.4f,%.3f,%.3f\n", len, lane, blat, n,
+    fprintf(f, "%d,%d,%d,%d,%d,%llu,%llu,%.4f,%.3f,%.3f,%zu\n", nout, len, lane, blat, n,
             (unsigned long long)dc, (unsigned long long)(n - 1) * len, bpc,
-            (double)(burst_count - b0) / n, (double)(memslv.wbeats - w0) / n);
+            (double)(burst_count - b0) / n, (double)(memslv.wbeats - w0) / n, memslv.max_out);
     printf("perf: len %5d lane %2d blat %3d  %7.2f B/cycle\n", len, lane, blat, bpc);
   }
   fclose(f);
@@ -417,6 +427,7 @@ int main(int argc, char** argv) {
   bool perf = false;
   for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "+perf") perf = true;
   if (perf) {
+    perf_argc = argc; perf_argv = argv;
     int r = run_perf();
     dut->final();
     delete dut; delete ctx;
@@ -617,6 +628,54 @@ int main(int argc, char** argv) {
     check(mem.count(MR_BASE + 0x9000 + 65399) && mem.count(MR_BASE + 0x8040 + 32767),
           "large packets' last bytes placed");
   }
+  // ---- several bursts in flight (DMA_OUTSTANDING): long B latency -----------
+  // One-beat bursts (64 B packets) with a 64-clock B latency fill every slot;
+  // PSNs 0xFFFC.. wrap so each PSN bit passes through the deeper completion
+  // queue entries. Inside that: a frame cut at 70 B (inside the header, no
+  // payload) while no slot is free (abort before the AW), a mid-payload cut
+  // (zero-filled final burst, aborted entry), a frame with 130 B after its
+  // payload (final entry waits for the frame to close), and a zero-length
+  // packet behind bursts in flight (waits for them, keeps commit order).
+  {
+    config(MR_BASE, 0x20000, 0xFFFC);
+    memslv.blat = 64;
+    int acks3 = ack_count;
+    uint16_t psn = 0xFFFC;
+    // 3 one-beat packets, then a 64 B packet at lane 32 placed at 0xFE0: its
+    // first beat ends a 4 KB page (burst 1, the 4th slot) and its lane-shift
+    // tail beat opens the next page (burst 2, needs no payload). Cut to 120 B,
+    // the frame turns out short after burst 1, while burst 2 waits for a slot:
+    // the abort lands before its AW, so burst 2 is never issued.
+    for (int i = 0; i < 3; i++, psn++) rx.push_packet(build_write(psn, RKEY, 64 * i, 64));
+    std::vector<uint8_t> edge_cut = build_write(psn, RKEY, 0x0FE0, 64);
+    edge_cut.resize(120);
+    rx.push_packet(edge_cut);                                  // abort before AW
+    rx.push_packet(build_write(psn, RKEY, 0x0FE0, 64)); psn++; // resend whole
+    std::vector<uint8_t> hdr_cut = build_write(psn, RKEY, 0x1100, 100);
+    hdr_cut.resize(70);
+    rx.push_packet(hdr_cut);                                   // cut inside the header
+    rx.push_packet(build_write(psn, RKEY, 0x1100, 100)); psn++;
+    for (int i = 0; i < 3; i++, psn++) rx.push_packet(build_write(psn, RKEY, 0x2000 + 64 * i, 64));
+    uint16_t mid_psn = psn;
+    std::vector<uint8_t> mid_cut = build_write(psn, RKEY, 0x3000, 300);
+    mid_cut.resize(74 + 150);
+    rx.push_packet(mid_cut);                                   // zero-filled, aborted
+    rx.push_packet(build_write(psn, RKEY, 0x3000, 300)); psn++;
+    std::vector<uint8_t> longf = build_write(psn, RKEY, 0x4000, 200); psn++;
+    for (int i = 0; i < 130; i++) longf.push_back((uint8_t)(0xC0 + i));
+    rx.push_packet(longf);                                     // frame open after payload
+    for (int i = 0; i < 2; i++, psn++) rx.push_packet(build_write(psn, RKEY, 0x5000 + 64 * i, 64));
+    rx.push_packet(build_write(psn, RKEY, 0x6000, 0)); psn++;  // zero-length behind them
+    drain(40000);
+    for (int k = 0; k < 400; k++) tick();
+    memslv.blat = -1;
+    check(memslv.max_out >= 4, "four bursts in flight at once");
+    check(ack_count - acks3 == 13 && ack_cums.back() == psn, "in-order commits, no ACK for cut frames");
+    check(axil_read(CSR_EXP_PSN) == psn, "EXP_PSN after the outstanding-burst run");
+    check(mem.count(MR_BASE + 0x3000 + 299) && mem[MR_BASE + 0x3000 + 299] ==
+          (uint8_t)((299 * 7 + mid_psn) & 0xFF), "resent packet after a zero-filled abort");
+  }
+
   // ---- a release of exactly 255: PSNs 1..254 held, then 0 -------------------
   config(MR_BASE, 0x8000, 0x600);
   for (int i = 1; i < 255; i++) rx.push_packet(build_write(0x600 + i, RKEY, 64 * i, 1));

@@ -1,141 +1,179 @@
-# Throughput study — what single-outstanding bursts cost
+# Throughput — the DMA with bursts in flight
 
-**Question.** The DMA write engine (`uet_axi_dma_wr`) keeps one AXI burst in
-flight: it issues AW, streams the W beats, then waits for B before the next
-AW. How much write bandwidth does that cost, and is a pipelined DMA (several
-bursts outstanding) worth building?
+**Background.** PR #18 measured the original write engine, which kept one AXI
+burst in flight and waited for each B response before the next AW. The DMA,
+not the RX link, limited throughput everywhere: ≥ 4 KB payloads got ~50 % of
+the link at a 64-clock B latency.
 
-**Answer.**
-- **The DMA is the bottleneck at every point measured; the RX link never is.**
-- **Large packets** (≥ 4 KB) reach 91–97 % of the RX-link ceiling when B
-  returns within 4 clocks. That falls to 78 % at 16 clocks, ~50 % at 64 and
-  ~33 % at 128.
-- **Small packets** are poor even at zero B latency: 64 B payloads reach 50 %
-  of the link ceiling at L = 0 and 4 % at L = 64.
-- **Hiding the B latency for large packets** takes 2–4 outstanding bursts.
-- **Small packets need many more outstanding bursts:** 64 B packets need ~23
-  at L = 64, since each is its own one-beat burst. There, the realistic fix
-  is a fabric that answers B quickly, not a deeper DMA alone.
+**What changed.** `uet_axi_dma_wr` now keeps up to `MAX_OUT` bursts in flight
+(`uet_axi_bridge` parameter `DMA_OUTSTANDING`, default **4**). The issue side
+(AW / W) moves straight on to the next burst, or the next packet, while
+earlier bursts wait for their B. An in-order completion queue turns each
+packet's final B into its commit.
+
+**Result.**
+
+| case | 1 in flight | 4 in flight |
+|---|---|---|
+| ≥ 4 KB payloads, B latency 0–128 clocks | 21–62 B/clk | **96–98 %** of the RX-link ceiling |
+| 1 KB, L = 64 | 12.5 B/clk | **50.0 B/clk** (4.0×) |
+| 4 KB, L = 64 | 31.5 B/clk | **60.2 B/clk** (1.9×) |
+| 64 KB, L = 128 | 21.1 B/clk | **62.8 B/clk** (3.0×) |
+
+- Latency is fully hidden for ≥ 4 KB payloads up to L = 128, and for 1 KB up
+  to L ≈ 64.
+- Small packets gain up to 4× but remain latency-bound at long latencies
+  (64 B: 18 % of the link at L = 64). Each is a one-beat burst, so 4 slots
+  cover only ~4 packets' worth of latency; see "Sizing" below.
 
 ## Method
 
-`make perf` (Verilator harness `dv/verilator/sim_main.cpp +perf`, optimized
-build, ~3 s) sweeps:
+`make perf` builds the Verilator harness (`dv/verilator/sim_main.cpp +perf`)
+twice: `DMA_OUTSTANDING = 1` and `= 4` (`PERF_OUTS`). Each build sweeps:
 
-- payload length: 1, 64, 256, 1024, 4096, 9000, 65475 B (65475 is the largest
-  legal payload, `MAX_PAYLOAD`);
+- payload length: 1, 64, 256, 1024, 4096, 9000, 65475 B;
 - start lane: 0 and 32;
 - B latency L: 0, 4, 16, 64, 128 clocks from a burst's last W beat to BVALID.
 
 Each point streams 12–200 back-to-back, in-order packets into a contiguous
 buffer, so 4 KB splits fall where a real buffer puts them. RX TVALID, AWREADY,
-WREADY and TX TREADY are always high, so only the DMA's own behaviour and L
-limit the rate. Throughput is payload bytes per clock between the first and
-last ACK (one ACK per commit, i.e. after a packet's last B), which is steady
-state. At the bridge's 512-bit width, 1 B/clk at 250 MHz is 2 Gb/s, and the
-64 B/clk peak is 128 Gb/s.
+WREADY and TX TREADY are always high. The memory model returns B responses in
+order (one AXI ID), each exactly L clocks after its burst's last W beat, back
+to back when due. Throughput is payload bytes per clock between the first and
+last ACK, which is steady state. At 250 MHz, 1 B/clk = 2 Gb/s and the 64 B/clk
+peak is 128 Gb/s.
 
-**RX-link ceiling:** the MAC delivers one 64 B beat per clock carrying the 74 B
-header plus payload, so payload/clk ≤ len / ⌈(74 + len) / 64⌉.
+**RX-link ceiling:** one 64 B beat per clock carrying the 74 B header plus
+payload, so payload/clk ≤ len / ⌈(74 + len) / 64⌉.
 
 ## The timing model
 
-Every measured point (65 of 65) matches, within 0.15 %:
+`dv/verilator/perf_report.py` predicts every point with an executable
+recurrence over the exact burst sequence the harness sends (64 B beats, ≤ 64
+beats per burst, no 4 KB crossing). For burst k with `beats` W beats and AW
+accepted at a[k]:
 
-> **clocks per packet = W beats + bursts × (2 + L) + 3**
+```
+issue:  a[k] >= a[k-1] + beats[k-1] + 1        next burst of the same packet
+        a[k] >= a[k-1] + beats[k-1] + 1 + 3    first burst of the next packet
+slots:  a[k] >= B[k-N] + 1                     at most N bursts in flight
+B:      B[k]  = max(a[k] + beats + 1 + L,      latency after the last W
+                    a[k] + beats + 2 (final),  final entry waits one S_FIN clock
+                    B[k-1] + 1)                in order, one per clock
+```
 
-- **Per burst:** its W beats, one AW cycle and one B-handshake cycle, plus the
-  full B latency L. Nothing overlaps while the DMA waits for B.
-- **Per packet:** 3 clocks of descriptor / commit handoff.
-- **Bursts:** a burst is at most 64 beats (4 KB / 64 B), so bursts per packet
-  is the number of 4 KB pages the packet spans.
+All 130 points (N = 1 and N = 4) match within 0.44 %. `make perf` fails if any
+point leaves the model by more than 1 %, and CI runs it. A configuration the
+model wasn't built for is caught: the N = 4 data checked as if N = 3 misses
+21 points. At N = 1 the recurrence reduces to PR #18's closed form, minus the
+two idle states the old engine spent between packets (`S_B` → `S_DONE` →
+`S_IDLE`): a 64 B packet now takes 5 clocks instead of 6.
 
-`dv/verilator/perf_report.py` checks the model against every point and fails
-`make perf` if a point misses by more than 1 %. A timing change in the RTL
-therefore has to update this model rather than drift. CI runs `make perf` in
-the coverage job.
+The Verilator UVM env's `uet_perf_test` measures independently, with UVM
+agents and the same recurrence in SystemVerilog, for the `DMA_OUTSTANDING`
+that `tb_top` builds. It runs in `make uvm` (4096 B, L = 16) and fails above
+2 % off. Spot checks at N = 4, each matching the model to the reported digit:
 
-An independent measurement agrees to the cycle. The Verilator UVM env's
-`uet_perf_test` (`+PERF_LEN`, `+PERF_LANE`, `+PERF_BLAT`) uses UVM agents
-instead of the C++ bus models and computes the same model from the address
-arithmetic. Results:
-- 4096 B / L = 16: 48.19 B/clk;
-- 65475 B / L = 0: 61.83;
-- 1024 B lane 32 / L = 64: 9.95;
-- 9000 B / L = 128: 16.05.
-
-The default test (4096 B, L = 16) runs in `make uvm` and fails above 2 % off.
+| payload | lane | L | measured B/clk |
+|---:|---:|---:|---:|
+| 4096 | 0 | 16 | 60.24 |
+| 4096 | 32 | 128 | 42.53 |
+| 1024 | 0 | 64 | 50.05 |
+| 64 | 0 | 64 | 4.04 |
+| 65475 | 0 | 128 | 62.78 |
+| 256 | 32 | 16 | 28.28 |
 
 ## Results (start lane 0)
 
-Payload B/clk, with % of the RX-link ceiling in brackets:
+Payload B/clk, 1 in flight → **4 in flight**, with % of the RX-link ceiling
+for 4 in flight:
 
-| payload | RX ceiling | L=0 | L=4 | L=16 | L=64 | L=128 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 B | 0.50 | 0.17 (33 %) | 0.10 (20 %) | 0.05 (9 %) | 0.01 (3 %) | 0.01 (2 %) |
-| 64 B | 21.33 | 10.67 (50 %) | 6.40 (30 %) | 2.91 (14 %) | 0.91 (4 %) | 0.48 (2 %) |
-| 256 B | 42.67 | 28.44 (67 %) | 19.69 (46 %) | 10.24 (24 %) | 3.51 (8 %) | 1.87 (4 %) |
-| 1024 B | 56.89 | 48.76 (86 %) | 40.96 (72 %) | 27.68 (49 %) | 12.05 (21 %) | 6.87 (12 %) |
-| 4096 B | 62.06 | 59.36 (96 %) | 56.11 (90 %) | 48.19 (78 %) | 30.80 (50 %) | 20.79 (34 %) |
-| 9000 B | 63.38 | 59.86 (94 %) | 55.19 (87 %) | 44.73 (71 %) | 25.44 (40 %) | 16.15 (25 %) |
-| 65475 B | 63.88 | 61.83 (97 %) | 58.30 (91 %) | 49.79 (78 %) | 31.43 (49 %) | 21.07 (33 %) |
+| payload | RX ceiling | L=0 | L=16 | L=64 | L=128 |
+|---:|---:|---:|---:|---:|---:|
+| 1 B | 0.50 | 0.20 → **0.20** (40 %) | 0.05 → **0.20** (40 %) | 0.01 → **0.06** (12 %) | 0.01 → **0.03** (6 %) |
+| 64 B | 21.33 | 12.80 → **12.80** (60 %) | 3.37 → **12.80** (60 %) | 0.96 → **3.86** (18 %) | 0.49 → **1.98** (9 %) |
+| 256 B | 42.67 | 32.00 → **32.00** (75 %) | 11.64 → **32.00** (75 %) | 3.66 → **14.75** (35 %) | 1.91 → **7.73** (18 %) |
+| 1024 B | 56.89 | 51.20 → **51.20** (90 %) | 30.12 → **51.20** (90 %) | 12.49 → **49.97** (88 %) | 7.01 → **28.25** (50 %) |
+| 4096 B | 62.06 | 60.24 → **60.24** (97 %) | 49.95 → **60.24** (97 %) | 31.51 → **60.24** (97 %) | 21.11 → **60.24** (97 %) |
+| 9000 B | 63.38 | 60.26 → **61.15** (96 %) | 45.41 → **61.15** (96 %) | 25.66 → **61.15** (96 %) | 16.24 → **61.15** (96 %) |
+| 65475 B | 63.88 | 61.89 → **62.78** (98 %) | 49.90 → **62.78** (98 %) | 31.48 → **62.78** (98 %) | 21.09 → **62.78** (98 %) |
 
-**Unaligned starts.** A start lane of 32 costs up to one extra beat per
-packet, plus an extra burst whenever the packet then crosses a 4 KB page.
-- 4096 B at lane 32 spans two pages: at L = 64 it gets 20.48 instead of 30.80.
-- 1024 B at lane 32 crosses a page every fourth packet (1.25 bursts per
-  packet).
+**What still limits throughput:**
+- **When latency is hidden:** the issue side's own overhead, about 1 AW clock
+  per burst plus 3 clocks per packet.
+- **Small packets:** that overhead is a large share. 64 B payloads reach at
+  most 60 % of the link even at L = 0, since the frame is 3 RX beats but each
+  packet costs 5 clocks.
 
-The full sweep is in `dv/verilator/perf.csv` after `make perf`
-(`python3 dv/verilator/perf_report.py dv/verilator/perf.csv --md` prints every
-point as a table).
+**Unaligned starts** (lane 32) cost up to one extra beat per packet, plus an
+extra burst whenever the packet then crosses a 4 KB page. For example, 4096 B
+at lane 32 alternates a 64-beat and a 1-beat burst and gets 42.5 B/clk at
+L = 128.
 
-## What a pipelined DMA would buy
+The full sweep is in `dv/verilator/perf_<N>.csv` after `make perf`.
+`python3 dv/verilator/perf_report.py dv/verilator/perf_1.csv dv/verilator/perf_4.csv --md`
+prints every point.
 
-**Large packets.** With k bursts outstanding and AW issued while the previous
-burst's W beats stream, the per-burst cost drops from 64 + 2 + L to about
-64 beats once k ≥ ⌈(64 + 2 + L) / 64⌉. The RX link then becomes the limit:
-- 30.80 → up to 62.06 B/clk at 4 KB / L = 64 (2.0×);
-- 21.07 → up to 63.88 at 64 KB / L = 128 (3.0×).
+## Sizing `DMA_OUTSTANDING`
 
-**Small packets.** These are one-beat bursts, so each outstanding slot covers
-only the packet's ~3 RX beats. Outstanding bursts needed to run at the RX
-ceiling:
+A burst occupies a slot from its AW until its B, about `beats + L + 2` clocks.
+To hide latency L, the slots must cover the time the issue side needs for the
+bursts behind it:
 
-| payload | RX beats / packet | L=16 | L=64 | L=128 |
-|---:|---:|---:|---:|---:|
-| 64 B | 3 | 7 | 23 | 45 |
-| 256 B | 6 | 4 | 12 | 23 |
-| 1024 B | 18 | 2 | 5 | 9 |
-| 4096 B | 66 | 2 | 2 | 3 |
-| 9000 B | 142 | 2 | 3 | 4 |
-| 65475 B | 1025 | 2 | 3 | 4 |
+| payload | to hide L=16 | L=64 | L=128 |
+|---:|---:|---:|---:|
+| 64 B | 7 | 23 | 45 |
+| 256 B | 4 | 12 | 23 |
+| 1024 B | 2 | 5 | 9 |
+| ≥ 4096 B | 2 | 3 | 4 |
 
-The 3-clock per-packet handoff also has to overlap with the previous packet's
-B wait. That means accepting the next descriptor before the current commit,
-with commits retired in order as their B responses return.
+The default of 4 hides up to L = 128 for bulk transfers (≥ 4 KB). Raising it
+costs one 18-bit completion-queue entry per slot, with wider in-flight and
+entry counters. The formal proof runs at 2, and the simulation benches and
+`make perf` at 4 and 1. Small-packet line rate at long latency would also need
+the 3-clock per-packet handoff overlapped (descriptor pipelining) and far more
+slots. It's a separate design point, not pursued.
 
-These projections are upper bounds from the model, not measurements of a
-design that exists.
+## How the engine works (and stays correct)
 
-## Recommendation
+- **Issue side** (`S_IDLE → S_AW → S_W → … → S_FIN → S_IDLE`):
+  - AWVALID rises only with a free slot.
+  - Once raised, the AW is held until accepted, even if the frame aborts.
+  - After a burst's last W beat the engine goes to the packet's next burst, or
+    to `S_FIN` after its final burst.
+- **`S_FIN`:** the final burst's completion entry waits until the parser closes
+  the frame (`frame_open` low) or aborts it.
+  - A truncated frame can deliver every payload beat, the last one short, and
+    only turn out short at its RX TLAST, after the DMA wrote it.
+  - The old engine noticed while it waited for B; this one would otherwise
+    have queued a commit already. The cocotb truncated-frame test caught that
+    during development.
+- **Completion queue:** one entry per burst, {final, aborted, PSN}. B responses
+  pop it in order, and a final, non-aborted entry commits its PSN one clock
+  later. BREADY is high only while the queue holds an entry, so the final B
+  can't overtake its entry.
+- **Abort:** the burst in progress completes zero-filled and carries the
+  final, aborted entry. An abort before the next burst's AW issues no more
+  bursts, so the packet never commits. No ACK goes out either way, so the
+  sender retransmits.
+- **Zero-length packets** (`S_Z`) wait until nothing is in flight, then commit,
+  to keep commit order.
+- **Status:** `issue_busy` gates the parser's next frame. `busy` (anything in
+  flight) drives `STATUS.ACTIVE`, so software still sees the bridge busy until
+  every write has completed.
 
-1. **If the target fabric returns B within ~4 clocks** (posted writes acked at
-   the first interconnect stage), the current design already delivers
-   ≥ 87 % of the link for ≥ 4 KB payloads. A pipelined DMA isn't worth its
-   complexity for bulk RDMA writes there.
-2. **If B latency is tens of clocks** (memory-controller or PCIe-side acks), a
-   DMA with **4 outstanding bursts** recovers 2–3× for ≥ 1 KB payloads. It
-   needs:
-   - a small AW/W decoupling queue;
-   - an in-order commit FIFO keyed by burst so the PSN commit still follows
-     the packet's last B;
-   - the abort path to drain the outstanding bursts before skipping the commit.
-
-   Formal (AXI rules, one commit per packet), the UVM scoreboards and the
-   coverage waivers would all need updating.
-3. **Small-packet (≤ 256 B) line rate** needs both deep outstanding and
-   descriptor pipelining. Treat it as a separate goal from (2).
-
-Measure the target fabric's B latency first; the tables above then give the
-expected gain directly.
+Verified by:
+- **Formal (`make formal`, `MAX_OUT = 2`):** AXI rules including the in-flight
+  bound, per-packet beat accounting, and the completion queue equal to a
+  spec-level shadow queue, so commits are exactly the in-order final,
+  non-aborted B responses. Proved unbounded, all 11 covers reached
+  (including all slots busy, an abort before an AW, the final entry waiting
+  for its frame, a zero-length packet behind bursts in flight, and a commit
+  while the next packet issues). Mutants caught: one burst too many in
+  flight, a commit that ignores the abort flag, and the final entry queued at
+  its last W beat.
+- **Simulation:** the cocotb directed + random benches, both UVM environments,
+  and the C++ harness at 100 % of coverable points.
+- **Fill all four slots:** the harness's outstanding-burst scenario (one-beat
+  bursts with a 64-clock B latency) and the UVM random test (B delay up to 48
+  clocks).

@@ -4,13 +4,18 @@
 // Only constrains the DUT's inputs; the assertions live in
 // uet_axi_dma_wr_props.svh (included by the RTL under `ifdef FORMAL`).
 //
-//   * descriptor: offered only while the engine is idle (the parser admits a
-//     packet only when the DMA is free); length <= `FV_DMA_MAXLEN; the address
-//     leaves headroom so addr + len cannot wrap 2^64;
+//   * descriptor: offered only while the issue side is idle (the parser admits
+//     a packet only then; bursts of earlier packets may still await their B);
+//     length <= `FV_DMA_MAXLEN; the address leaves headroom so addr + len
+//     cannot wrap 2^64;
 //   * payload AXI4-Stream source: TVALID/TDATA held until accepted;
-//   * parser abort: only while busy, with no payload offered, held until idle;
-//   * AXI4 slave: B only for a burst whose WLAST has gone, held until BREADY;
-//     AWREADY / WREADY completely free (arbitrary back-pressure);
+//   * parser abort: only while the issue side is busy and the frame open, with
+//     no payload offered, held until the issue side is idle;
+//   * frame_open (the parser is inside the frame): free, but held while an
+//     abort is;
+//   * AXI4 slave: B only for a burst whose WLAST has gone (any number owed, in
+//     order), held until BREADY; AWREADY / WREADY completely free;
+//   * MAX_OUT = FV_OUT (2): bursts the engine may keep in flight;
 //   * no valids during reset.
 //
 // Research/DV model.
@@ -18,7 +23,9 @@
 `default_nettype none
 `include "uet_pkg.sv"
 
-module fv_uet_axi_dma_wr (
+module fv_uet_axi_dma_wr #(
+    parameter int FV_OUT = 2
+) (
     input wire          clk,
     input wire          rst_n,
     input wire [63:0]   d_addr,
@@ -31,12 +38,13 @@ module fv_uet_axi_dma_wr (
     input wire          s_pl_tvalid,
     input wire          s_pl_tlast,
     input wire          pl_abort,
+    input wire          frame_open,
     input wire          m_axi_awready,
     input wire          m_axi_wready,
     input wire [1:0]    m_axi_bresp,
     input wire          m_axi_bvalid
 );
-  wire         busy, s_pl_tready;
+  wire         busy, issue_busy, s_pl_tready;
   wire [63:0]  m_axi_awaddr;
   wire [7:0]   m_axi_awlen;
   wire [2:0]   m_axi_awsize;
@@ -50,11 +58,13 @@ module fv_uet_axi_dma_wr (
   uet_pkg::wr_desc_t desc;
   assign desc = {d_addr, d_len, d_psn, d_msg_id};
 
-  uet_axi_dma_wr dut (
+  uet_axi_dma_wr #(.MAX_OUT(FV_OUT)) dut (
       .clk(clk), .rst_n(rst_n),
-      .s_desc(desc), .s_desc_valid(s_desc_valid), .busy(busy),
+      .s_desc(desc), .s_desc_valid(s_desc_valid),
+      .issue_busy(issue_busy), .busy(busy),
       .s_pl_tdata(s_pl_tdata), .s_pl_tkeep(s_pl_tkeep), .s_pl_tvalid(s_pl_tvalid),
       .s_pl_tready(s_pl_tready), .s_pl_tlast(s_pl_tlast), .pl_abort(pl_abort),
+      .frame_open(frame_open),
       .m_axi_awaddr(m_axi_awaddr), .m_axi_awlen(m_axi_awlen),
       .m_axi_awsize(m_axi_awsize), .m_axi_awburst(m_axi_awburst),
       .m_axi_awvalid(m_axi_awvalid), .m_axi_awready(m_axi_awready),
@@ -71,7 +81,6 @@ module fv_uet_axi_dma_wr (
   reg         p_rst_n, p_pl_stall, p_b_stall, p_abort;
   reg [511:0] p_tdata;
   reg [1:0]   p_bresp;
-  reg         e_b_owed;                       // a WLAST went, its B not yet
   always @(posedge clk) begin
     p_rst_n    <= rst_n;
     p_pl_stall <= s_pl_tvalid && !s_pl_tready;
@@ -79,22 +88,22 @@ module fv_uet_axi_dma_wr (
     p_tdata    <= s_pl_tdata;
     p_bresp    <= m_axi_bresp;
     p_abort    <= pl_abort;
-    if (!rst_n)                                     e_b_owed <= 1'b0;
-    else if (m_axi_wvalid && m_axi_wready && m_axi_wlast) e_b_owed <= 1'b1;
-    else if (m_axi_bvalid && m_axi_bready)          e_b_owed <= 1'b0;
   end
 
   always @(*) begin
     if (!rst_n) assume (!s_desc_valid && !s_pl_tvalid && !m_axi_bvalid);
     if (s_desc_valid) begin
-      assume (!busy);
+      assume (!issue_busy);
       assume (d_len <= `FV_DMA_MAXLEN);   // default in uet_axi_dma_wr_props.svh
       assume (d_addr[63:62] == 2'b00);
     end
-    if (m_axi_bvalid) assume (e_b_owed);
-    // parser abort: only while a packet is in progress, no payload with it
-    // (the parser offers none in S_ABORT), held until the engine is idle
-    if (pl_abort) assume (busy && !s_pl_tvalid);
+    // "B only for a burst whose WLAST has gone" is assumed in
+    // uet_axi_dma_wr_props.svh, on the WLAST/B counter its invariants use
+    // (Yosys 0.33 has no hierarchical references to tie a copy here to it)
+    // parser abort: only while a packet is in the issue side and its frame is
+    // open, no payload with it (the parser offers none in S_ABORT), held until
+    // the issue side is idle
+    if (pl_abort) assume (issue_busy && frame_open && !s_pl_tvalid);
 `ifdef FV_DMA_DATA
     assume (!pl_abort);               // placement is checked for whole packets
 `endif
@@ -109,11 +118,10 @@ module fv_uet_axi_dma_wr (
     if (f_past_valid && rst_n && p_rst_n) begin
       if (p_pl_stall) assume (s_pl_tvalid && s_pl_tdata == p_tdata);
       if (p_b_stall)  assume (m_axi_bvalid && m_axi_bresp == p_bresp);
-      if (p_abort && busy) assume (pl_abort);
+      if (p_abort && issue_busy) assume (pl_abort);
     end
   end
 
-  // the B-owed tracker above must agree with the DUT (BREADY = waiting for B)
-  always @(*) if (f_past_valid && rst_n) assert (e_b_owed == m_axi_bready);
+
 endmodule
 `default_nettype wire
