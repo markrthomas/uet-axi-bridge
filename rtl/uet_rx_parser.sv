@@ -67,7 +67,9 @@ module uet_rx_parser
     // frame_abort with it: the frame ended short of its header's length (the
     // DMA zero-fills what it still owes and skips the commit)
     output logic              frame_end,
-    output logic              frame_abort
+    output logic              frame_abort,
+    // PSN of the frame frame_end closes (its descriptor's PSN)
+    output logic [15:0]       frame_psn
 );
 
   // payload sub-beat offset: bytes of beat 1 that precede the payload
@@ -235,6 +237,9 @@ module uet_rx_parser
   assign frame_end   = end_hdr | end_pay | end_flush | end_drop;
   assign frame_abort = (end_pay & short_pay) | (end_flush & short_q);
   assign trunc_err   = frame_abort;
+  // (bytes 44..45 lie in beat 0, which d0 holds until the next frame's first
+  // beat, so the header decode still has it at the frame's end)
+  assign frame_psn   = h_psn;
 
   // ---- tready ---------------------------------------------------------------
   always_comb begin

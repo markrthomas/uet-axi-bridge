@@ -65,6 +65,7 @@ package uet_pkg;
   localparam logic [15:0] UET_UDP_PORT   = 16'h12B9;   // 4793: IANA "uet" UDP port (UEC)
   localparam logic [3:0]  PDS_TYPE_RUD_REQ = 4'h1;     // pds.ctl[7:4]
   localparam logic [3:0]  PDS_TYPE_ACK     = 4'h3;     // pds.ctl[7:4] (TX ACK)
+  localparam logic [3:0]  PDS_TYPE_NACK    = 4'h4;     // pds.ctl[7:4] (TX NACK)
   localparam logic [3:0]  PDS_NEXTHDR_SES  = 4'h2;     // pds.ctl[3:0]
   localparam logic [3:0]  PDS_NEXTHDR_NONE = 4'h0;     // ACK carries no SES
 
@@ -72,6 +73,22 @@ package uet_pkg;
   localparam int unsigned PSN_WIN   = 256;
   localparam int unsigned SACK_BYTES = 16;             // 128 bits in the ACK
   localparam logic [7:0]  UET_OP_RDMA_WRITE = 8'h01;   // ses.opcode
+
+  // NACK reason (pds.flags byte of a NACK frame, offset 43)
+  localparam logic [7:0]  NACK_RKEY   = 8'd1;    // R_Key mismatch (packet dropped)
+  localparam logic [7:0]  NACK_BOUNDS = 8'd2;    // offset + length past MR_LEN (dropped)
+  localparam logic [7:0]  NACK_TRUNC  = 8'd3;    // accepted frame ended short (not committed)
+  localparam logic [7:0]  NACK_OOW    = 8'd4;    // PSN ahead of the scoreboard window
+
+  // ack / nack frame field offsets (TX, 64 B frame)
+  localparam int unsigned OFF_ACK_CUM   = 44;    // 2B cumulative PSN (next expected)
+  localparam int unsigned OFF_NACK_PSN  = 46;    // 2B NACKed PSN (0 in an ACK)
+  localparam int unsigned OFF_ACK_SACK  = 48;    // 16B SACK bitmap
+
+  // CTRL bits
+  localparam int unsigned CTRL_ENABLE   = 0;
+  localparam int unsigned CTRL_SOFT_RST = 1;     // self-clearing
+  localparam int unsigned CTRL_NACK_DIS = 2;     // 1: send no NACKs
 
   // ses.flags bit positions
   localparam int unsigned SES_FLAG_SOM = 0;
@@ -91,6 +108,7 @@ package uet_pkg;
   localparam logic [11:0] CSR_ID         = 12'h20;
   localparam logic [11:0] CSR_EXP_PSN    = 12'h24;   // RO live next-expected PSN
   localparam logic [11:0] CSR_COMMIT_CNT = 12'h28;   // RO packets written + ACKed
+  localparam logic [11:0] CSR_NACK_CNT   = 12'h2C;   // RO [15:0] NACKs sent, [31:16] dropped
 
   localparam logic [31:0] UET_ID_VALUE = 32'h5545_5401; // "UET" + v1
 

@@ -23,6 +23,7 @@ CSR_RX_PKT_CNT = 0x1C
 CSR_ID         = 0x20
 CSR_EXP_PSN    = 0x24   # RO live next-expected PSN (cumulative ACK point)
 CSR_COMMIT_CNT = 0x28   # RO packets fully written (each one ACKed)
+CSR_NACK_CNT   = 0x2C   # RO [15:0] NACKs sent, [31:16] NACKs dropped
 
 UET_ID_VALUE   = 0x55455401
 
@@ -35,6 +36,12 @@ STS_TRUNC_ERR  = 1 << 3
 # CTRL bits
 CTRL_ENABLE     = 1 << 0
 CTRL_SOFT_RESET = 1 << 1
+CTRL_NACK_DIS   = 1 << 2
+
+# TX frames: pds.ctl[7:4] type; NACK reason codes (pds.flags, byte 43)
+PDS_TYPE_ACK  = 0x3
+PDS_TYPE_NACK = 0x4
+NACK_RKEY, NACK_BOUNDS, NACK_TRUNC, NACK_OOW = 1, 2, 3, 4
 
 BEAT_BYTES = 64
 
@@ -239,12 +246,33 @@ UET_UDP_PORT = 0x12B9   # 4793: IANA "uet" UDP port (UEC)
 
 
 class AxisTxMonitor:
+    """Collects TX frames: ACKs in .acks, NACKs in .nacks, both in .frames
+    (arrival order). A NACK also carries the cumulative PSN and SACK."""
     def __init__(self, dut):
         self.dut = dut
-        self.acks = []              # list of decoded ACK dicts
+        self.frames = []            # every decoded frame, in order
+        self.acks = []              # ACK frames
+        self.nacks = []             # NACK frames ("code", "psn")
 
     def init(self):
         self.dut.m_axis_tx_tready.value = 0
+
+    @staticmethod
+    def decode(fb):
+        return {
+            "raw": fb,
+            "ctl": fb[42] >> 4,
+            "code": fb[43],
+            "cum": (fb[44] << 8) | fb[45],
+            "psn": (fb[46] << 8) | fb[47],
+            "dst_mac": fb[0:6],
+            "src_mac": fb[6:12],
+            "ip_src": fb[26:30],
+            "ip_dst": fb[30:34],
+            "udp_sport": (fb[34] << 8) | fb[35],
+            "udp_dport": (fb[36] << 8) | fb[37],
+            "sack": fb[48:64],
+        }
 
     async def run(self, ready=True):
         d = self.dut
@@ -254,18 +282,14 @@ class AxisTxMonitor:
             if d.m_axis_tx_tvalid.value == 1 and d.m_axis_tx_tready.value == 1:
                 data = int(d.m_axis_tx_tdata.value)
                 fb = bytes((data >> (8 * k)) & 0xFF for k in range(BEAT_BYTES))
-                self.acks.append({
-                    "raw": fb,
-                    "ctl": fb[42] >> 4,
-                    "cum": (fb[44] << 8) | fb[45],
-                    "dst_mac": fb[0:6],
-                    "src_mac": fb[6:12],
-                    "ip_src": fb[26:30],
-                    "ip_dst": fb[30:34],
-                    "udp_sport": (fb[34] << 8) | fb[35],
-                    "udp_dport": (fb[36] << 8) | fb[37],
-                    "sack": fb[48:64],
-                })
+                f = self.decode(fb)
+                self.frames.append(f)
+                if f["ctl"] == PDS_TYPE_NACK:
+                    self.nacks.append(f)
+                else:
+                    assert f["ctl"] == PDS_TYPE_ACK, f"TX frame of unknown PDS type {f['ctl']:#x}"
+                    assert f["code"] == 0 and f["psn"] == 0, "ACK with NACK fields set"
+                    self.acks.append(f)
 
 
 def bytes_to_beats(pkt: bytes, beat_bytes=BEAT_BYTES):

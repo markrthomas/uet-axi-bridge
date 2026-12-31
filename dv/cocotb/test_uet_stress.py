@@ -11,7 +11,8 @@ checks the whole result against an independent Python reference model:
 
 The stream mixes valid writes (random offset / length / payload, naturally
 hitting unaligned lanes and 4 KB-boundary burst splits), wrong-R_Key packets and
-out-of-bounds packets (both dropped, sticky error flags set). PSNs for the valid
+out-of-bounds packets (both dropped, sticky error flags set, one NACK each with
+its reason and PSN). PSNs for the valid
 writes are a shuffled contiguous block so the scoreboard sees genuine
 out-of-order reassembly with gaps that fill and release the cumulative ACK.
 
@@ -29,7 +30,7 @@ from cocotb.triggers import ClockCycles, RisingEdge
 from bfm import (AxiLiteMaster, AxisRxDriver, AxiMemSlave, AxisTxMonitor,
                  build_uet_write, CSR_CTRL, CSR_STATUS, CSR_RX_PKT_CNT,
                  CTRL_ENABLE, CTRL_SOFT_RESET, STS_RKEY_ERR, STS_BOUNDS_ERR,
-                 STS_ACTIVE)
+                 STS_ACTIVE, CSR_NACK_CNT, NACK_RKEY, NACK_BOUNDS)
 from test_uet_bridge import configure_mr, CLK_NS, MR_BASE, RKEY
 
 
@@ -77,8 +78,10 @@ async def setup_stress(dut, backpressure, seed):
 def plan_stream(rnd, n, mr_len, base_psn, max_len):
     """Build a list of op dicts for one run and the reference expectations.
 
-    Returns (ops, golden, exp_cnt, exp_cums, exp_rkey, exp_bounds) where `golden`
-    is the expected {addr: byte} image and `exp_cums` the cumulative-ACK sequence.
+    Returns (ops, golden, exp_cnt, exp_cums, exp_rkey, exp_bounds, exp_nacks)
+    where `golden` is the expected {addr: byte} image, `exp_cums` the
+    cumulative-ACK sequence and `exp_nacks` the (code, PSN) of each NACK, in
+    order (one per rejected packet).
     """
     # PSNs for the accepted writes: a shuffled contiguous block (realistic RUD
     # reassembly) plus a few duplicates to exercise the "already set" path.
@@ -102,6 +105,7 @@ def plan_stream(rnd, n, mr_len, base_psn, max_len):
     exp_rkey = False
     exp_bounds = False
     exp_cums = []
+    exp_nacks = []
     psn_model = PsnModel(base_psn)
     built = []
 
@@ -121,20 +125,24 @@ def plan_stream(rnd, n, mr_len, base_psn, max_len):
             length = rnd.randint(1, max_len)
             offset = rnd.randint(0, mr_len - length)
             bad = (RKEY ^ (rnd.getrandbits(32) | 1)) & 0xFFFFFFFF
-            pkt = build_uet_write(psn=0, rkey=bad, offset=offset,
+            bpsn = rnd.getrandbits(16)
+            pkt = build_uet_write(psn=bpsn, rkey=bad, offset=offset,
                                   payload=bytes(rnd.getrandbits(8)
                                                 for _ in range(length)))
             exp_rkey = True
+            exp_nacks.append((NACK_RKEY, bpsn))
             built.append(pkt)
         else:  # bounds: offset + length strictly past MR_LEN
             length = rnd.randint(1, max_len)
             offset = rnd.randint(mr_len - length + 1, mr_len + max_len)
-            pkt = build_uet_write(psn=0, rkey=RKEY, offset=offset,
+            bpsn = rnd.getrandbits(16)
+            pkt = build_uet_write(psn=bpsn, rkey=RKEY, offset=offset,
                                   length=length, payload=b"")
             exp_bounds = True
+            exp_nacks.append((NACK_BOUNDS, bpsn))
             built.append(pkt)
 
-    return built, golden, exp_cnt, exp_cums, exp_rkey, exp_bounds
+    return built, golden, exp_cnt, exp_cums, exp_rkey, exp_bounds, exp_nacks
 
 
 async def run_random(dut, seed, n, mr_len=0x6000, max_len=2048,
@@ -148,7 +156,7 @@ async def run_random(dut, seed, n, mr_len=0x6000, max_len=2048,
     await axil.write(CSR_CTRL, CTRL_ENABLE | CTRL_SOFT_RESET)
     await ClockCycles(dut.clk, 4)
 
-    pkts, golden, exp_cnt, exp_cums, exp_rkey, exp_bounds = plan_stream(
+    pkts, golden, exp_cnt, exp_cums, exp_rkey, exp_bounds, exp_nacks = plan_stream(
         rnd, n, mr_len, base_psn, max_len)
 
     dut._log.info("stress seed=0x%X: %d packets (%d accepted), mr_len=0x%X, "
@@ -160,7 +168,7 @@ async def run_random(dut, seed, n, mr_len=0x6000, max_len=2048,
 
     # wait for every accepted write to commit + ACK, then settle
     for _ in range(200 * exp_cnt + 5000):
-        if len(tx.acks) >= exp_cnt:
+        if len(tx.acks) >= exp_cnt and len(tx.nacks) >= len(exp_nacks):
             break
         await RisingEdge(dut.clk)
     await ClockCycles(dut.clk, 20)
@@ -192,9 +200,16 @@ async def run_random(dut, seed, n, mr_len=0x6000, max_len=2048,
     assert cums == exp_cums, \
         f"seed 0x{seed:X}: cum-ACK sequence mismatch\n  dut={cums}\n  exp={exp_cums}"
 
+    # --- 5. one NACK per rejected packet, in order; none sent are dropped ----
+    nacks = [(f["code"], f["psn"]) for f in tx.nacks]
+    assert nacks == exp_nacks, \
+        f"seed 0x{seed:X}: NACK sequence mismatch\n  dut={nacks}\n  exp={exp_nacks}"
+    ncnt = await axil.read(CSR_NACK_CNT)
+    assert ncnt == len(exp_nacks), f"seed 0x{seed:X}: NACK_CNT 0x{ncnt:08X} != {len(exp_nacks)} sent, 0 dropped"
+
     dut._log.info("stress seed=0x%X OK: %d writes placed, %d bursts, "
-                  "cum-ACK -> %d", seed, exp_cnt, len(mem.bursts),
-                  cums[-1] if cums else base_psn)
+                  "cum-ACK -> %d, %d NACKs", seed, exp_cnt, len(mem.bursts),
+                  cums[-1] if cums else base_psn, len(nacks))
 
 
 # ----------------------------------------------------------------- fixed sweep

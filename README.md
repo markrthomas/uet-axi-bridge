@@ -39,9 +39,9 @@ make sim        # cocotb directed bench on Icarus
 make regress    # lint + sim (the fast gate)
 make stress     # randomized cocotb bench vs. a Python golden model
 make coverage   # Verilator --coverage C++ harness -> coverage.info (lcov)
-make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser (~8 min)
+make formal     # BMC + k-induction + cover: CSR, PSN, DMA, RX parser, TX framer (~15 min)
 make waves      # dump test_ooo_delivery + open dv/waves/ooo_delivery.gtkw
-make wave-<t>   # same for any directed test; wave-check-all checks all 15
+make wave-<t>   # same for any directed test; wave-check-all checks all 16
 make trace      # Verilator harness FST trace (dv/verilator/trace.fst)
 make perf       # throughput sweep, DMA_OUTSTANDING 1/4/8, vs the DMA timing model (docs/THROUGHPUT.md)
 make uvm        # UVM env on Verilator >= 5.030 + uvm-core (dv/uvm/verilator)
@@ -90,27 +90,38 @@ bounds validation + payload realignment + streaming), AXI4-MM DMA write engine
 up to `DMA_OUTSTANDING` bursts in flight, pipelined with the parser so every
 packet size runs at the RX-link ceiling while the slots cover the B latency —
 [`docs/THROUGHPUT.md`](docs/THROUGHPUT.md)),
-256-bit PSN scoreboard, and TX ACK framer; CSRs expose the live next-expected
-PSN (`EXP_PSN`) and a commit count; truncated frames are aborted without an
-ACK. `make regress` runs 15 cocotb tests:
+256-bit PSN scoreboard, and TX ACK / NACK framer; CSRs expose the live
+next-expected PSN (`EXP_PSN`), a commit count and NACK counts (`NACK_CNT`);
+truncated frames are aborted without an ACK. **NACKs** go back for R_Key and
+bounds rejects (to the rejected packet's own sender), truncated frames and
+PSNs ahead of the scoreboard window, so the sender retransmits at once instead
+of after a timeout (frame layout and reasons:
+[`docs/register_map.md`](docs/register_map.md); `CTRL.NACK_DIS` turns them
+off). `make regress` runs 16 cocotb tests:
 CSR smoke, RX validation (incl. a wrapping offset and an IPv4/SES length
 mismatch), soft reset, in-order placement (1 B–1000 B), unaligned
 offsets, 4 KB split, AXI/RX backpressure, in-order ACK with address swap, and
 the out-of-order delivery sequence (PSN 3→1→4→2, cumulative ACK 1/2/2/5),
-the live-status CSRs, and truncated-frame aborts.
+the live-status CSRs, truncated-frame aborts (each NACKed), and NACKs
+(every reason, own-sender addressing, a duplicate only re-ACKed, a format drop
+unanswered, `NACK_DIS`, a dropped NACK and NACK-before-ACK under a held TX).
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
 golden model, and `make coverage` runs a Verilator `--coverage` C++ harness:
-**100 % of coverable line / branch / toggle points** (5631/5631), with 151
+**100 % of coverable line / branch / toggle points** (5817/5817), with 166
 structurally unreachable points waived in
 [`dv/verilator/coverage_waivers.txt`](dv/verilator/coverage_waivers.txt), each
 with its reason (RTL constant, formal proof or arithmetic bound). Raw: line
-89/92, branch 108/108, toggle 5434/5582. It also writes `coverage.info` (lcov).
+91/94, branch 114/114, toggle 5612/5775. It also writes `coverage.info` (lcov).
 
 `make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's
 AXI4-Lite slave behaviour and register semantics; the PSN scoreboard's
 invariants (exact SACK, never ACKs past an uncommitted PSN, progress,
-out-of-window no-op) for an arbitrary PSN; and the DMA write engine's AXI4
+out-of-window no-op, a NACK exactly for a commit ahead of the window) for an
+arbitrary PSN; the TX framer's AXI4-Stream rules and NACK slot (every NACK
+request sent or dropped exactly once, never an ACK update lost, a pending NACK
+before a pending ACK, each frame answering the header current at its start);
+and the DMA write engine's AXI4
 write-master rules (stability, 4 KB split, AW and W independent with W allowed
 ahead of AW, WLAST/beat counts, the bound on bursts in flight, contiguous
 bursts, one commit per packet after the last B, in order) plus exact
@@ -118,11 +129,17 @@ WSTRB and payload-byte placement with free data; and the RX parser's
 framing and validation (status only on beat 1, mutually exclusive; accept ==
 format incl. IPv4 length & R_Key & 65-bit bounds; descriptor decode; payload
 beat count / TLAST / TKEEP and bytes for whole frames; one frame end per
-accepted packet, to the DMA), and that every
+accepted packet, to the DMA, with its PSN), and that every
 descriptor it emits is ≤ 65475 B for any input — the bound the DMA's 11-bit
 beat / 7-bit burst counters are sized to (the DMA proves them equal to 32-bit
 reference counts across that range).
 Every cover is reachable.
+
+The TX-framer proof found a pre-existing AXI4-Stream bug, fixed: the ACK
+frame's addresses came straight from the stored outer header, which every
+accepted packet overwrites (its IPv4 ID differs per packet), so TDATA could
+change while TVALID was high and TREADY low. The frame's header is now
+captured when it starts.
 
 The RX-parser proof found two RTL bugs, both fixed: a bounds check that wrapped
 at 2^64 (a crafted `ses.offset` could make the DMA write outside the memory

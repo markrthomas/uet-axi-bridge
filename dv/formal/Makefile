@@ -11,6 +11,8 @@
 #                    length <= MAX_PAYLOAD (the DMA's counter-width contract)
 #   uet_axi_dma_wr_data  same DMA, -D FV_DMA_DATA: exact WSTRB + payload byte
 #                    placement (one-hot payload, see uet_axi_dma_wr_props.svh)
+#   uet_tx_framer    ACK / NACK frames: AXI4-Stream rules, NACK slot (taken /
+#                    dropped / sent exactly once), no lost ACK, arbitration
 #
 # Each job runs three passes on the same SMT2 model:
 #   bmc    bounded model check from reset           (DEPTH_BMC cycles)
@@ -44,7 +46,7 @@ RTL     := $(REPO)/rtl
 BUILD   := build
 
 JOBS    := uet_csr uet_pds_tracker uet_axi_dma_wr uet_axi_dma_wr_data uet_rx_parser \
-           uet_rx_parser_any uet_rx_parser_len
+           uet_rx_parser_any uet_rx_parser_len uet_tx_framer
 
 # A job proves module MOD_<job> (default: the job name) with harness
 # fv_<MOD>.sv; DEFS_<job> adds read_verilog defines, CHPARAM_<job> a chparam.
@@ -100,6 +102,9 @@ DEPTH_COV_uet_rx_parser_any := 8
 DEPTH_BMC_uet_rx_parser_len := 8
 DEPTH_IND_uet_rx_parser_len := 2
 DEPTH_COV_uet_rx_parser_len := 6
+DEPTH_BMC_uet_tx_framer    := 10
+DEPTH_IND_uet_tx_framer    := 3
+DEPTH_COV_uet_tx_framer    := 8
 
 .PHONY: all bmc prove cover clean $(addprefix bmc-,$(JOBS)) \
         $(addprefix prove-,$(JOBS)) $(addprefix cover-,$(JOBS))
@@ -114,7 +119,8 @@ cover: $(addprefix cover-,$(JOBS))
 # rtl/ -> Yosys-readable copies (imports stripped, package names qualified)
 $(BUILD)/src.stamp: yosys_compat.py $(wildcard $(RTL)/*.sv)
 	$(PYTHON) yosys_compat.py $(RTL)/uet_pkg.sv $(BUILD)/src \
-	    $(RTL)/uet_csr.sv $(RTL)/uet_pds_tracker.sv $(RTL)/uet_axi_dma_wr.sv $(RTL)/uet_rx_parser.sv
+	    $(RTL)/uet_csr.sv $(RTL)/uet_pds_tracker.sv $(RTL)/uet_axi_dma_wr.sv $(RTL)/uet_rx_parser.sv \
+	    $(RTL)/uet_tx_framer.sv
 	@touch $@
 
 $(BUILD)/fv_%.smt2: $(BUILD)/src.stamp $(wildcard fv_*.sv *.svh)

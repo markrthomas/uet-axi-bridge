@@ -34,7 +34,12 @@ module uet_pds_tracker
     output logic              ack_valid,
     output logic [15:0]       ack_cum_psn,     // next expected PSN (= base_psn)
     output logic [WIN-1:0]    ack_sack,       // bit j = base_psn+j received
-    output logic [15:0]       base_psn
+    output logic [15:0]       base_psn,
+    // a commit ahead of the window (PSN - base_psn in [WIN, 2^15)): written,
+    // not recorded, so it gets a NACK; one behind (a duplicate, PSN - base_psn
+    // >= 2^15) is only re-ACKed. Registered, with that commit's ACK.
+    output logic              oow_valid,
+    output logic [15:0]       oow_psn
 );
 
   localparam int unsigned IW = $clog2(WIN);   // window index width
@@ -51,6 +56,8 @@ module uet_pds_tracker
   assign idx16     = commit_psn - base_psn;
   // (spelled without a parameter-sized cast so Yosys' frontend reads it too)
   assign in_window = commit_valid & (idx16 < 16'(WIN));
+  logic ahead;
+  assign ahead     = commit_valid & ~in_window & ~idx16[15];
   assign onehot    = in_window ? ({{(WIN-1){1'b0}}, 1'b1} << idx16[IW-1:0]) : '0;
   assign bitmap_set = bitmap | onehot;
 
@@ -69,14 +76,19 @@ module uet_pds_tracker
       ack_valid   <= 1'b0;
       ack_cum_psn <= 16'd0;
       ack_sack    <= '0;
+      oow_valid   <= 1'b0;
+      oow_psn     <= 16'd0;
     end else if (soft_reset) begin
       base_psn    <= base_psn_init;
       bitmap      <= '0;
       ack_valid   <= 1'b0;
       ack_cum_psn <= base_psn_init;
       ack_sack    <= '0;
+      oow_valid   <= 1'b0;
     end else begin
       ack_valid <= 1'b0;
+      oow_valid <= ahead;
+      if (ahead) oow_psn <= commit_psn;
       if (commit_valid) begin
         base_psn    <= base_psn + 16'(adv);
         bitmap      <= bitmap_set >> adv;

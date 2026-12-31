@@ -33,6 +33,7 @@ module uet_csr
 
     // ---- configuration out --------------------------------------------------
     output logic         cfg_enable,
+    output logic         cfg_nack_dis,     // CTRL.NACK_DIS: send no NACKs
     output logic         cfg_soft_reset,   // 1-cycle pulse
     output logic [63:0]  cfg_mr_base,
     output logic [31:0]  cfg_mr_len,
@@ -46,17 +47,21 @@ module uet_csr
     input  logic         sts_bounds_err,   // pulse: bounds violation drop
     input  logic         sts_trunc_err,    // pulse: accepted frame ended short
     input  logic         sts_commit_inc,   // pulse: packet fully written (commit)
+    input  logic         sts_nack_sent,    // pulse: a NACK frame left on TX
+    input  logic [1:0]   sts_nack_drop,    // NACKs dropped this cycle (0..2)
     input  logic [15:0]  sts_exp_psn       // live next-expected PSN (scoreboard)
 );
 
   // ---- registers ------------------------------------------------------------
-  logic        ctrl_enable;
+  logic        ctrl_enable, ctrl_nack_dis;
+  logic [15:0] nack_sent_cnt, nack_drop_cnt;
   logic [31:0] mr_base_lo, mr_base_hi;
   logic [31:0] mr_len, mr_rkey, base_psn;
   logic [31:0] rx_pkt_cnt, commit_cnt;
   logic        err_rkey, err_bounds, err_trunc;
 
   assign cfg_enable   = ctrl_enable;
+  assign cfg_nack_dis = ctrl_nack_dis;
   assign cfg_mr_base  = {mr_base_hi, mr_base_lo};
   assign cfg_mr_len   = mr_len;
   assign cfg_mr_rkey  = mr_rkey;
@@ -117,6 +122,9 @@ module uet_csr
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       ctrl_enable  <= 1'b0;
+      ctrl_nack_dis <= 1'b0;
+      nack_sent_cnt <= 16'd0;
+      nack_drop_cnt <= 16'd0;
       mr_base_lo   <= 32'd0;
       mr_base_hi   <= 32'd0;
       mr_len       <= 32'd0;
@@ -136,8 +144,9 @@ module uet_csr
         unique case (s_axil_awaddr)
           CSR_CTRL: begin
             if (s_axil_wstrb[0]) begin
-              ctrl_enable  <= s_axil_wdata[0];
-              soft_reset_q <= s_axil_wdata[1];
+              ctrl_enable   <= s_axil_wdata[CTRL_ENABLE];
+              soft_reset_q  <= s_axil_wdata[CTRL_SOFT_RST];
+              ctrl_nack_dis <= s_axil_wdata[CTRL_NACK_DIS];
             end
           end
           CSR_STATUS: begin
@@ -164,7 +173,11 @@ module uet_csr
         err_rkey   <= 1'b0;
         err_bounds <= 1'b0;
         err_trunc  <= 1'b0;
+        nack_sent_cnt <= 16'd0;
+        nack_drop_cnt <= 16'd0;
       end else begin
+        if (sts_nack_sent)  nack_sent_cnt <= nack_sent_cnt + 16'd1;   // wraps
+        nack_drop_cnt <= nack_drop_cnt + {14'd0, sts_nack_drop};
         if (sts_rx_pkt_inc) rx_pkt_cnt <= rx_pkt_cnt + 32'd1;
         if (sts_commit_inc) commit_cnt <= commit_cnt + 32'd1;
         if (sts_rkey_err)   err_rkey   <= 1'b1;
@@ -203,7 +216,7 @@ module uet_csr
         s_axil_rvalid <= 1'b1;
         s_axil_rresp  <= 2'b00;
         unique case (araddr_q)
-          CSR_CTRL:       s_axil_rdata <= {30'd0, 1'b0, ctrl_enable};
+          CSR_CTRL:       s_axil_rdata <= {29'd0, ctrl_nack_dis, 1'b0, ctrl_enable};
           CSR_STATUS:     s_axil_rdata <= status_word;
           CSR_MR_BASE_LO: s_axil_rdata <= mr_base_lo;
           CSR_MR_BASE_HI: s_axil_rdata <= mr_base_hi;
@@ -214,6 +227,7 @@ module uet_csr
           CSR_ID:         s_axil_rdata <= UET_ID_VALUE;
           CSR_EXP_PSN:    s_axil_rdata <= {16'd0, sts_exp_psn};
           CSR_COMMIT_CNT: s_axil_rdata <= commit_cnt;
+          CSR_NACK_CNT:   s_axil_rdata <= {nack_drop_cnt, nack_sent_cnt};
           default:        s_axil_rdata <= 32'd0;
         endcase
       end else if (s_axil_rvalid && s_axil_rready) begin
@@ -237,22 +251,28 @@ module uet_csr
   // pulse counts once, soft reset wins over a same-cycle pulse, and a read
   // returns the count at the cycle the read was accepted.
   reg [31:0] f_rx, f_commit;
+  reg [15:0] f_nsent, f_ndrop;          // NACK_CNT halves: wrap at 2^16
   always @(posedge clk)
     if (!rst_n || cfg_soft_reset) begin
-      f_rx <= 32'd0; f_commit <= 32'd0;
+      f_rx <= 32'd0; f_commit <= 32'd0; f_nsent <= 16'd0; f_ndrop <= 16'd0;
     end else begin
       f_rx     <= f_rx     + {31'd0, sts_rx_pkt_inc};
       f_commit <= f_commit + {31'd0, sts_commit_inc};
+      f_nsent  <= f_nsent  + {15'd0, sts_nack_sent};
+      f_ndrop  <= f_ndrop  + {14'd0, sts_nack_drop};
     end
   reg        f_rd_cnt;
   reg [31:0] f_rd_val;
   always @(posedge clk) begin
     f_rd_cnt <= s_axil_arready && s_axil_arvalid && !s_axil_rvalid &&
-                (araddr_q == CSR_RX_PKT_CNT || araddr_q == CSR_COMMIT_CNT);
-    f_rd_val <= (araddr_q == CSR_RX_PKT_CNT) ? f_rx : f_commit;
+                (araddr_q == CSR_RX_PKT_CNT || araddr_q == CSR_COMMIT_CNT ||
+                 araddr_q == CSR_NACK_CNT);
+    f_rd_val <= (araddr_q == CSR_RX_PKT_CNT) ? f_rx :
+                (araddr_q == CSR_COMMIT_CNT) ? f_commit : {f_ndrop, f_nsent};
   end
   always @(*) if (f_past_valid && rst_n) begin
     assert (rx_pkt_cnt == f_rx && commit_cnt == f_commit);
+    assert (nack_sent_cnt == f_nsent && nack_drop_cnt == f_ndrop);
     if (f_rd_cnt) assert (s_axil_rvalid && s_axil_rdata == f_rd_val);
   end
 `endif

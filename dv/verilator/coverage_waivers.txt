@@ -52,5 +52,10 @@ toggle   | uet_csr.sv        | commit_cnt  | 31:9 | as rx_pkt_cnt
 # -- FSM safety defaults: every state is enumerated, and formal proves the state
 #    register never leaves the legal set
 line     | uet_axi_dma_wr.sv | default: state <= S_IDLE; | - | proved: assert (state <= S_DONE) (dv/formal/uet_axi_dma_wr_props.svh)
-line     | uet_rx_parser.sv  | default: state <= S_IDLE; | - | proved: assert (state <= S_ABORT) (dv/formal/uet_rx_parser_props.svh)
+line     | uet_rx_parser.sv  | default: state <= S_IDLE; | - | proved: assert (state <= S_DROP) (dv/formal/uet_rx_parser_props.svh)
 line     | uet_tx_framer.sv  | default: state <= S_IDLE; | - | 1-bit state, both encodings (S_IDLE, S_SEND) are case items
+# -- NACK reason codes are the constants 1..4 (uet_pkg NACK_RKEY .. NACK_OOW),
+#    selected by the bridge's nk_code mux: bits 7:3 are 0 in every case
+toggle   | uet_axi_bridge.sv | nk_code   | 7:3 | mux of NACK_RKEY/BOUNDS/TRUNC/OOW = 1..4: bits 7:3 constant 0
+toggle   | uet_tx_framer.sv  | nack_code | 7:3 | port of the bridge's nk_code above
+toggle   | uet_tx_framer.sv  | nk_code   | 7:3 | registered copy of nack_code

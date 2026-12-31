@@ -190,9 +190,33 @@ TOP.uet_axi_bridge.ack_cum_psn[15:0]
 @1000200
 -PSN scoreboard
 @800200
--TX ACK stream (bridge -> MAC)
+-NACKs
+@28
+TOP.uet_axi_bridge.nk_valid
+@22
+TOP.uet_axi_bridge.nk_code[7:0]
+@22
+TOP.uet_axi_bridge.nk_psn[15:0]
+@28
+TOP.uet_axi_bridge.oow_valid
+@28
+TOP.uet_axi_bridge.u_tx.nk_v
+@28
+TOP.uet_axi_bridge.tx_nack_sent
+@28
+TOP.uet_axi_bridge.tx_nack_drop
+@28
+TOP.uet_axi_bridge.nk_lost
+@28
+TOP.uet_axi_bridge.cfg_nack_dis
+@1000200
+-NACKs
+@800200
+-TX ACK / NACK stream (bridge -> MAC)
 @28
 TOP.uet_axi_bridge.u_tx.state
+@28
+TOP.uet_axi_bridge.u_tx.send_nack
 @28
 TOP.uet_axi_bridge.m_axis_tx_tvalid
 @28
@@ -202,4 +226,4 @@ TOP.uet_axi_bridge.m_axis_tx_tlast
 @22
 TOP.uet_axi_bridge.m_axis_tx_tdata[511:0]
 @1000200
--TX ACK stream (bridge -> MAC)
+-TX ACK / NACK stream (bridge -> MAC)

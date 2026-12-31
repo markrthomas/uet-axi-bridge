@@ -24,7 +24,8 @@
 //     (descriptor), in the first cycle in which its frame has been consumed
 //     through TLAST and its payload is out (or the frame ended short and the
 //     last beat it can fill is out); never otherwise. The header beat (the
-//     descriptor) waits for desc_ready.
+//     descriptor) waits for desc_ready. frame_psn is the PSN of the packet
+//     frame_end ends (for the truncation NACK).
 //   Truncated frames — frame_abort (= trunc_err) fires exactly with the
 //     frame_end of an accepted frame with length > 0 whose real size (TKEEP on
 //     its TLAST beat) is below 74 + length. So for any frame the parser is
@@ -135,6 +136,8 @@
   // been consumed through TLAST (earlier cycle). The end is due once both the
   // input is done and the payload is (all out, or the short frame's last beat).
   reg  f_owe, f_ind;
+  reg  [15:0] f_apsn;                    // PSN of the accepted packet in hand
+  always @(posedge clk) if (m_desc_valid) f_apsn <= f_psn;
   wire f_owe_now = f_owe || m_desc_valid;
   wire f_ind_now = f_ind || (f_in_hs && s_axis_rx_tlast);
   // (on the header beat: done only for length 0 — no payload, no output yet)
@@ -227,6 +230,7 @@
     if (m_desc_valid) assert (!f_owe);
     assert (frame_end == (f_owe_now && f_ind_now && f_pld_now));
     assert (frame_abort == trunc_err);
+    if (frame_end) assert (frame_psn == (m_desc_valid ? f_psn : f_apsn));
     // (a frame that ran past its length — its tail dropped in S_DROP — is
     // never short; its byte count may run on without bound there)
     if (frame_end && state != S_DROP)
@@ -250,6 +254,7 @@
     // S_FLUSH / S_DROP (accepted) or comes with the header beat (len 0 + TLAST)
     assert (f_owe == ((state == S_PAY || state == S_FLUSH || state == S_DROP) && acc_q));
     if (state == S_PAY) assert (acc_q);
+    if (f_owe) assert (d0[8*44 +: 16] == {f_apsn[7:0], f_apsn[15:8]});   // its PSN bytes, held
     if (state == S_FLUSH) assert (acc_q && f_ind);
     if (state == S_PAY || state == S_DROP) assert (!f_ind);
     if (state == S_DROP && acc_q) assert (!f_pl_open);
