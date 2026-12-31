@@ -538,6 +538,9 @@ package uet_tb_pkg;
       bit [63:0]   q_addr[$];
       bit [7:0]    q_len[$];
       int unsigned b_owed = 0, b_wait = 0, wbeat = 0;
+      bit [511:0]  wq_data[$];   // W beats ahead of their AW
+      bit [63:0]   wq_strb[$];
+      bit          wq_last[$];
       vif.awready <= 0; vif.wready <= 0;
       vif.bvalid  <= 0; vif.bresp  <= 2'b00;
       forever begin
@@ -545,6 +548,7 @@ package uet_tb_pkg;
         if (!vif.mem_cb.rst_n) begin
           vif.awready <= 0; vif.wready <= 0; vif.bvalid <= 0;
           q_addr.delete(); q_len.delete(); b_owed = 0; wbeat = 0;
+          wq_data.delete(); wq_strb.delete(); wq_last.delete();
           continue;
         end
         if (vif.mem_cb.awvalid && vif.mem_cb.awready) begin
@@ -555,21 +559,25 @@ package uet_tb_pkg;
             `uvm_error("MEM", $sformatf("burst crosses 4 KB: 0x%0h len %0d", vif.mem_cb.awaddr, vif.mem_cb.awlen))
           q_addr.push_back(a0); q_len.push_back(vif.mem_cb.awlen);
         end
+        // W may come before its AW (AXI4): buffer it, place it once the AW is in
         if (vif.mem_cb.wvalid && vif.mem_cb.wready) begin
-          if (q_addr.size() == 0) `uvm_error("MEM", "W beat with no burst open")
-          else begin
-            wr_beat wb = wr_beat::type_id::create("wb");
-            wb.addr = q_addr[0] + 64 * wbeat; wb.data = vif.mem_cb.wdata;
-            wb.strb = vif.mem_cb.wstrb; wb.awlen = q_len[0]; wb.first = (wbeat == 0);
-            beat_ap.write(wb);
-            if (vif.mem_cb.wlast != (wbeat == int'(q_len[0])))
-              `uvm_error("MEM", $sformatf("WLAST %0b on beat %0d of AWLEN %0d", vif.mem_cb.wlast, wbeat, q_len[0]))
-            if (wbeat == int'(q_len[0])) begin
-              void'(q_addr.pop_front()); void'(q_len.pop_front());
-              wbeat = 0; b_owed++;
-            end else wbeat++;
-          end
+          wq_data.push_back(vif.mem_cb.wdata); wq_strb.push_back(vif.mem_cb.wstrb);
+          wq_last.push_back(vif.mem_cb.wlast);
         end
+        while (q_addr.size() != 0 && wq_data.size() != 0) begin
+          wr_beat wb = wr_beat::type_id::create("wb");
+          bit wl = wq_last.pop_front();
+          wb.addr = q_addr[0] + 64 * wbeat; wb.data = wq_data.pop_front();
+          wb.strb = wq_strb.pop_front(); wb.awlen = q_len[0]; wb.first = (wbeat == 0);
+          beat_ap.write(wb);
+          if (wl != (wbeat == int'(q_len[0])))
+            `uvm_error("MEM", $sformatf("WLAST %0b on beat %0d of AWLEN %0d", wl, wbeat, q_len[0]))
+          if (wbeat == int'(q_len[0])) begin
+            void'(q_addr.pop_front()); void'(q_len.pop_front());
+            wbeat = 0; b_owed++;
+          end else wbeat++;
+        end
+        if (wq_data.size() > 64) `uvm_error("MEM", "more than a burst of write data ahead of its AW")
         if (vif.mem_cb.bvalid && vif.mem_cb.bready) begin
           vif.bvalid <= 0;
           b_owed--;

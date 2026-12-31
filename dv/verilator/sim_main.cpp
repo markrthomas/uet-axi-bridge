@@ -86,11 +86,14 @@ static uint8_t wide_byte(const VlWide<16>& w, int k) {
 // ---- AXI4-MM slave FSM ------------------------------------------------------
 struct MemSlave {
   // AXI4 slave with independent channels: every accepted AW is queued (the
-  // DMA may keep several bursts in flight), W beats fill the oldest queued
-  // burst, and each burst's B is due a set latency after its last W beat,
-  // returned in order (one AXI ID).
+  // DMA may keep several bursts in flight), W beats are buffered until their
+  // AW is there (AXI4 lets write data come first) and fill the oldest queued
+  // burst, and each burst's B is due a set latency after the burst completes
+  // (its AW and last W both in), returned in order (one AXI ID).
   struct Burst { uint64_t aligned; uint32_t awlen; };
+  struct WBeat { VlWide<16> data; uint64_t strb; bool last; };
   std::deque<Burst> awq;      // accepted AWs, W not finished
+  std::deque<WBeat> wq;       // W beats not yet placed (data ahead of its AW)
   std::deque<uint64_t> bq;    // cycle each owed B may be presented
   uint32_t beat = 0;
   bool throttle = false;      // random wready
@@ -100,6 +103,7 @@ struct MemSlave {
   int blat = -1;              // >= 0: fixed write-response latency (perf mode)
   bool record = true;         // keep written bytes in `mem` (off in perf mode)
   uint64_t wbeats = 0;        // W beats accepted
+  uint64_t w_early = 0;       // W beats accepted before their AW
   size_t max_out = 0;         // most bursts seen in flight (AW accepted, B not)
   uint32_t step() { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); return lfsr; }
   size_t in_flight() const { return awq.size() + bq.size(); }
@@ -108,9 +112,8 @@ struct MemSlave {
     bool awr = true;
     if (stall_aw) awr = step() & 1;
     dut->m_axi_awready = awr;
-    // wready: while a burst is open, optionally throttled (stall path)
-    bool wr = !awq.empty();
-    if (throttle && wr) wr = step() & 1;
+    bool wr = true;
+    if (throttle) wr = step() & 1;
     dut->m_axi_wready = wr;
     bool bv = !bq.empty() && bq.front() <= cyc;
     dut->m_axi_bvalid = bv;
@@ -128,20 +131,28 @@ struct MemSlave {
       awq.push_back(b); burst_count++;
     }
     if (dut->m_axi_wvalid && dut->m_axi_wready) {
-      check(!awq.empty(), "W beat with no burst open");
+      WBeat w;
+      for (int i = 0; i < 16; i++) w.data[i] = dut->m_axi_wdata[i];
+      w.strb = dut->m_axi_wstrb; w.last = dut->m_axi_wlast;
+      if (awq.empty()) w_early++;
+      wq.push_back(w); wbeats++;
+    }
+    while (!awq.empty() && !wq.empty()) {
       const Burst& b = awq.front();
-      uint64_t ws = dut->m_axi_wstrb;
-      wbeats++;
+      const WBeat& w = wq.front();
       if (record)
         for (int L = 0; L < 64; L++)
-          if ((ws >> L) & 1) mem[b.aligned + 64 * beat + L] = wide_byte(dut->m_axi_wdata, L);
-      check(dut->m_axi_wlast == (beat == b.awlen), "wlast on the burst's last beat only");
-      if (beat == b.awlen) {
+          if ((w.strb >> L) & 1) mem[b.aligned + 64 * beat + L] = wide_byte(w.data, L);
+      check(w.last == (beat == b.awlen), "wlast on the burst's last beat only");
+      bool done = (beat == b.awlen);
+      wq.pop_front();
+      if (done) {
         uint32_t d = blat >= 0 ? (uint32_t)blat : stall_aw ? (step() & 3) : 0;
         bq.push_back(cyc + 1 + d);
         awq.pop_front(); beat = 0;
       } else beat++;
     }
+    check(wq.size() <= 64, "more than a burst of write data ahead of its AW");
     if (in_flight() > max_out) max_out = in_flight();
   }
 };
@@ -546,6 +557,13 @@ int main(int argc, char** argv) {
   rx.push_packet(build_write(0, RKEY, 0xFFFFFFFFFFFFFFC0ull, -1, false)); // wraps 2^64
   drain(2000);
   memslv.throttle = true; memslv.stall_aw = true; tx.throttle = true; rx.gaps = true;
+  // a full 64-beat burst under W back-pressure (its first beat can stall in
+  // the burst's start cycle)
+  // (old PSNs 96..99: committed, out of the window, so no ACK change)
+  for (int i = 0; i < 4; i++) {
+    rx.push_packet(build_write(96 + i, RKEY, 0x1000 * (i + 1), 4096));
+    drain(60000);
+  }
   int acks0 = ack_count, ntrunc = 0;
   for (int i = 0; i < 16; i++) {
     int len = 65 + (rnd() % 1400);

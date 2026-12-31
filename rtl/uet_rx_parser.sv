@@ -11,10 +11,12 @@
 //
 // The payload starts at byte PROLOGUE_LEN (74) = 1 beat + 10 bytes, a constant
 // offset, so realignment is a fixed 2-beat barrel shift (plan "Step 2").
-// Backpressure on m_pl_tready propagates to s_axis_rx_tready. A new packet is
-// admitted only when the DMA's issue side is free (dma_busy == 0; the bridge
-// drives it with the DMA's issue_busy, so the DMA may still have bursts of
-// earlier packets awaiting their B).
+// Backpressure on m_pl_tready propagates to s_axis_rx_tready. A new frame's
+// first beat is taken at once; its header beat waits until the DMA can take
+// the descriptor (desc_ready), so the parser overlaps a frame's header with
+// the DMA finishing the previous packet. Each accepted frame ends with one
+// frame_end pulse (frame_abort if it was short); the parser never holds up
+// the stream for an abort.
 //
 // Research/DV model, NOT a compliant UET implementation.
 // =============================================================================
@@ -27,7 +29,10 @@ module uet_rx_parser
     input  logic              rst_n,
 
     input  logic              enable,
-    input  logic              dma_busy,       // back-pressure new packets
+    // the DMA takes a descriptor this cycle (its issue side is idle); the
+    // header beat waits for it, so a frame can start while the DMA finishes
+    // the previous packet
+    input  logic              desc_ready,
     input  logic [63:0]       cfg_mr_base,
     input  logic [31:0]       cfg_mr_len,
     input  logic [31:0]       cfg_mr_rkey,
@@ -58,8 +63,11 @@ module uet_rx_parser
     output logic              trunc_err,      // pulse: accepted frame ended short
     output logic              busy,
 
-    // ---- abort to the DMA (level, held until dma_busy drops) ----------------
-    output logic              pl_abort
+    // ---- end of an accepted frame (one pulse per descriptor) -----------------
+    // frame_abort with it: the frame ended short of its header's length (the
+    // DMA zero-fills what it still owes and skips the commit)
+    output logic              frame_end,
+    output logic              frame_abort
 );
 
   // payload sub-beat offset: bytes of beat 1 that precede the payload
@@ -93,7 +101,7 @@ module uet_rx_parser
   endfunction
 
   // ---- FSM ------------------------------------------------------------------
-  typedef enum logic [2:0] { S_IDLE, S_HDR, S_PAY, S_FLUSH, S_DROP, S_ABORT } state_e;
+  typedef enum logic [2:0] { S_IDLE, S_HDR, S_PAY, S_FLUSH, S_DROP } state_e;
   state_e state;
 
   logic [DATA_W-1:0] d0;        // captured beat 0 (header + outer)
@@ -103,18 +111,17 @@ module uet_rx_parser
   // ---- truncated-frame detection --------------------------------------------
   // The descriptor goes to the DMA at beat 1, before the frame's end is seen.
   // Count the frame's real bytes (TKEEP on the TLAST beat); if an accepted
-  // frame ends before 74 + length bytes, emit what there is, then hold
-  // pl_abort until the DMA is idle (it skips the commit: no ACK) and pulse
-  // trunc_err.
+  // frame ends before 74 + length bytes, emit what there is, then end the frame
+  // with frame_abort (the DMA skips the commit: no ACK) and pulse trunc_err.
   logic [32:0]       fbytes;    // frame bytes received so far
   logic [31:0]       len_q;     // ses.length of the accepted packet
   logic              short_q;   // its frame ended short (set at TLAST)
+  logic              acc_q;     // the frame in progress was accepted
 
   logic rx_hs;
   assign rx_hs = s_axis_rx_tvalid & s_axis_rx_tready;
 
   assign busy     = (state != S_IDLE);
-  assign pl_abort = (state == S_ABORT);
 
   logic [6:0]  beat_bytes;      // bytes this input beat carries
   logic [32:0] fbytes_now;      // frame bytes including this beat
@@ -214,18 +221,29 @@ module uet_rx_parser
   logic pl_fire;
   assign pl_fire = m_pl_tvalid & m_pl_tready;
 
-  // entering S_ABORT this cycle
-  assign trunc_err = pl_fire & ((state == S_FLUSH & short_q) |
-                                (state == S_PAY & rem <= 32'd64 & s_axis_rx_tlast & short_pay));
+  // ---- end of an accepted frame --------------------------------------------
+  //   header beat with TLAST, zero length       -> ends whole
+  //   last payload beat with TLAST              -> ends whole or short
+  //   flush beat                                -> ends whole or short (short_q)
+  //   TLAST while dropping an accepted frame's tail -> ends whole
+  // (a non-zero-length frame whose header beat has TLAST goes to S_FLUSH)
+  logic end_hdr, end_pay, end_flush, end_drop;
+  assign end_hdr   = hdr_beat & accept & (h_len == 32'd0) & s_axis_rx_tlast;
+  assign end_pay   = (state == S_PAY) & pl_fire & (rem <= 32'd64) & s_axis_rx_tlast;
+  assign end_flush = (state == S_FLUSH) & pl_fire;
+  assign end_drop  = (state == S_DROP) & rx_hs & s_axis_rx_tlast & acc_q;
+  assign frame_end   = end_hdr | end_pay | end_flush | end_drop;
+  assign frame_abort = (end_pay & short_pay) | (end_flush & short_q);
+  assign trunc_err   = frame_abort;
 
   // ---- tready ---------------------------------------------------------------
   always_comb begin
     unique case (state)
-      S_IDLE:  s_axis_rx_tready = enable & ~dma_busy;
-      S_HDR:   s_axis_rx_tready = 1'b1;
+      S_IDLE:  s_axis_rx_tready = enable;
+      S_HDR:   s_axis_rx_tready = desc_ready;   // the descriptor goes out now
       S_PAY:   s_axis_rx_tready = m_pl_tready;  // consume one input per output
       S_DROP:  s_axis_rx_tready = 1'b1;
-      default: s_axis_rx_tready = 1'b0;         // S_FLUSH / S_ABORT: no input
+      default: s_axis_rx_tready = 1'b0;         // S_FLUSH: no input
     endcase
   end
 
@@ -238,6 +256,7 @@ module uet_rx_parser
       fbytes  <= '0;
       len_q   <= '0;
       short_q <= 1'b0;
+      acc_q   <= 1'b0;
     end else begin
       if (rx_hs) fbytes <= (state == S_IDLE) ? {26'd0, beat_bytes} : fbytes_now;
       unique case (state)
@@ -254,6 +273,7 @@ module uet_rx_parser
             rem    <= h_len;
             len_q  <= h_len;
             short_q <= s_axis_rx_tlast & short_hdr;
+            acc_q   <= accept;
             if (!accept) begin
               state <= s_axis_rx_tlast ? S_IDLE : S_DROP;
             end else if (h_len == 32'd0) begin
@@ -272,7 +292,7 @@ module uet_rx_parser
             rem   <= rem - {25'd0, this_bytes};
             if (rem <= 32'd64) begin
               // last payload beat emitted this cycle
-              state <= !s_axis_rx_tlast ? S_DROP : (short_pay ? S_ABORT : S_IDLE);
+              state <= !s_axis_rx_tlast ? S_DROP : S_IDLE;
             end else if (s_axis_rx_tlast) begin
               state   <= S_FLUSH;           // input ended, residual in dprev
               short_q <= short_pay;
@@ -282,11 +302,6 @@ module uet_rx_parser
 
         S_FLUSH: begin
           if (pl_fire)
-            state <= short_q ? S_ABORT : S_IDLE;
-        end
-
-        S_ABORT: begin
-          if (!dma_busy)
             state <= S_IDLE;
         end
 

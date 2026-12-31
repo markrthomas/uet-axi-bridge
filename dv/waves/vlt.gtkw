@@ -104,7 +104,11 @@ TOP.uet_axi_bridge.u_rx_parser.fbytes[32:0]
 @28
 TOP.uet_axi_bridge.sts_trunc_err
 @28
-TOP.uet_axi_bridge.pl_abort
+TOP.uet_axi_bridge.frame_end
+@28
+TOP.uet_axi_bridge.frame_abort
+@28
+TOP.uet_axi_bridge.dma_desc_ready
 @1000200
 -RX parser
 @800200
@@ -132,7 +136,11 @@ TOP.uet_axi_bridge.u_dma.g[10:0]
 @22
 TOP.uet_axi_bridge.u_dma.burst_rem[6:0]
 @28
-TOP.uet_axi_bridge.u_dma.abort_q
+TOP.uet_axi_bridge.u_dma.aw_pend
+@28
+TOP.uet_axi_bridge.u_dma.tok_v
+@28
+TOP.uet_axi_bridge.u_dma.tok_a
 @28
 TOP.uet_axi_bridge.u_dma.zfill
 @1000200

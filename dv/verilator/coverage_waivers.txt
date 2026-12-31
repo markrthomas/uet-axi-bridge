@@ -20,6 +20,13 @@ toggle   | uet_axi_bridge.sv | s_axil_bresp  | 1:0 | port of the always-OKAY CSR
 toggle   | uet_csr.sv        | s_axil_rresp  | 1:0 | always OKAY: every assignment is 2'b00
 toggle   | uet_axi_bridge.sv | s_axil_rresp  | 1:0 | port of the always-OKAY CSR output above
 toggle   | uet_csr.sv        | status_word   | 31:4 | reserved STATUS bits: assign status_word = {28'd0, ...}
+# -- AWLEN <= 63: a burst is at most 64 beats (4 KB / 64 B). AWLEN is computed
+#    at a burst's start and held from aw_len_q, so it only ever carries a real
+#    burst's length. Formal: assert (m_axi_awlen <= 63 && aw_len_q <= 63) in
+#    every state (dv/formal/uet_axi_dma_wr_props.svh)
+toggle   | uet_axi_dma_wr.sv | m_axi_awlen   | 7:6 | <= 63 (formal: m_axi_awlen <= 8'd63, always)
+toggle   | uet_axi_bridge.sv | m_axi_awlen   | 7:6 | port of the DMA output above
+toggle   | uet_axi_dma_wr.sv | aw_len_q      | 7:6 | <= 63 (formal: aw_len_q <= 8'd63, always)
 # -- 64-byte alignment (low six address bits are zero by construction)
 toggle   | uet_axi_dma_wr.sv | alignbase        | 5:0 | {s_desc.addr[ADDR_W-1:6], 6'b0}
 toggle   | uet_axi_dma_wr.sv | g_byte           | 5:0 | {g, 6'b0}

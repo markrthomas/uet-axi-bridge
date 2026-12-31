@@ -175,12 +175,14 @@ class AxiMemSlave:
 
     async def run(self):
         """AW, W and B as independent channels: every accepted AW is queued
-        (the DMA may have several bursts in flight), W beats fill the oldest
+        (the DMA may have several bursts in flight), W beats are buffered until
+        their AW is there (AXI4 lets write data come first) and fill the oldest
         queued burst, and each completed burst owes one B, returned in order."""
         d = self.dut
         cocotb.start_soon(self._ready_driver())
         cocotb.start_soon(self._b_driver())
         aw_q = collections.deque()
+        w_q = collections.deque()           # (wdata, wstrb, wlast) not yet placed
         k = 0
         while True:
             await RisingEdge(d.clk)
@@ -195,21 +197,23 @@ class AxiMemSlave:
                     f"burst awaddr=0x{awaddr:X} awlen={awlen} crosses a 4 KB boundary"
                 aw_q.append((aligned, awlen))
             if d.m_axi_wvalid.value == 1 and d.m_axi_wready.value == 1:
-                assert aw_q, "W beat with no burst open"
+                w_q.append((int(d.m_axi_wdata.value), int(d.m_axi_wstrb.value),
+                            int(d.m_axi_wlast.value)))
+            while aw_q and w_q:
                 aligned, awlen = aw_q[0]
-                wdata = int(d.m_axi_wdata.value)
-                wstrb = int(d.m_axi_wstrb.value)
+                wdata, wstrb, wlast = w_q.popleft()
                 for L in range(BEAT_BYTES):
                     if (wstrb >> L) & 1:
                         self.mem[aligned + BEAT_BYTES * k + L] = (wdata >> (8 * L)) & 0xFF
-                assert (d.m_axi_wlast.value == 1) == (k == awlen), \
-                    f"wlast {int(d.m_axi_wlast.value)} on beat {k} of awlen {awlen}"
+                assert (wlast == 1) == (k == awlen), \
+                    f"wlast {wlast} on beat {k} of awlen {awlen}"
                 if k == awlen:
                     aw_q.popleft()
                     self.b_owed += 1
                     k = 0
                 else:
                     k += 1
+            assert len(w_q) <= 64, "more than a burst of write data ahead of its AW"
 
     async def _b_driver(self):
         d = self.dut
