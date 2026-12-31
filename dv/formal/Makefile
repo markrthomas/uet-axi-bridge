@@ -110,7 +110,7 @@ DEPTH_COV_uet_tx_framer    := 8
         $(addprefix prove-,$(JOBS)) $(addprefix cover-,$(JOBS))
 
 all: bmc prove cover
-	@echo "[FORMAL] all jobs: bmc + prove + cover PASS"
+	@echo "[FORMAL] all jobs: bmc + prove + cover PASS ($(words $(JOBS)) jobs)"
 
 bmc:   $(addprefix bmc-,$(JOBS))
 prove: $(addprefix prove-,$(JOBS))

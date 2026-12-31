@@ -30,8 +30,18 @@
     "coverage.info"
   ],
   "kpis": [
-    ["coverage", "coverable_points_pct"],
-    ["test", "cocotb_tests_passing"]
+    [
+      "coverage",
+      "coverable_points_pct"
+    ],
+    [
+      "test",
+      "cocotb_tests_passing"
+    ],
+    [
+      "formal",
+      "formal_jobs_passing"
+    ]
   ],
   "banners": [
     {
@@ -49,16 +59,39 @@
       "unit": "%",
       "match": "last",
       "regex": "^\\[COVERAGE\\] all\\s*:\\s*\\d+/\\d+ = (?P<value>[\\d.]+)% of coverable points"
+    },
+    {
+      "flow": "formal",
+      "category": "formal",
+      "name": "formal_jobs_passing",
+      "unit": "jobs",
+      "match": "last",
+      "regex": "^\\[FORMAL\\] all jobs: bmc \\+ prove \\+ cover PASS \\((?P<value>\\d+) jobs\\)"
+    },
+    {
+      "flow": "coverage",
+      "category": "coverage",
+      "name": "coverage_points_waived",
+      "unit": "points",
+      "match": "last",
+      "regex": "^\\[COVERAGE\\] all\\s*:.*of coverable points, (?P<value>\\d+) waived"
     }
   ],
   "gaps": [
     {
       "category": "formal",
       "name": "sby_tasks",
-      "detail": "formal is yosys-smtbmc driven (dv/formal/Makefile), not SymbiYosys .sby; no per-task artifacts for the kit to parse. The formal flow's PASS/FAIL + wall time are still measured."
+      "detail": "formal is yosys-smtbmc driven (dv/formal/Makefile), not SymbiYosys .sby; no per-task artifacts for the kit to parse. Measured instead: the flow's PASS/FAIL, wall time, and the passing job count from the Makefile's summary banner (formal_jobs_passing)."
     }
   ],
   "sections": [
-    ["test", "Directed + stress checks"]
+    [
+      "test",
+      "Directed + stress checks"
+    ],
+    [
+      "formal",
+      "Formal (yosys-smtbmc)"
+    ]
   ]
 }
