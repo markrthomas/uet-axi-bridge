@@ -45,7 +45,7 @@
 module uet_axi_dma_wr
   import uet_pkg::*;
 #(
-    parameter int MAX_OUT = 4           // bursts in flight (AW sent, B not yet)
+    parameter int MAX_OUT = 8           // bursts in flight (AW sent, B not yet)
 ) (
     input  logic              clk,
     input  logic              rst_n,

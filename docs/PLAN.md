@@ -36,7 +36,7 @@ Single clock `clk`, active-low synchronous reset `rst_n`.
 | 1 | `uet_csr.sv` | AXI4-Lite CSR block | **done** |
 | 2 | `uet_rx_parser.sv` | outer + UET PDS/SES parse, validation, write descriptor, payload realign + stream (backpressure) | **done** |
 | 2 | — payload realignment | fixed 2-beat barrel shift onto byte-0 | **done** (in parser) |
-| 3 | `uet_axi_dma_wr.sv` | AXI4-MM write engine: AW/W/B, lane shift, 4 KB split, `wstrb`, up to `DMA_OUTSTANDING` (4) bursts in flight, in-order commits | **done** |
+| 3 | `uet_axi_dma_wr.sv` | AXI4-MM write engine: AW/W/B, lane shift, 4 KB split, `wstrb`, up to `DMA_OUTSTANDING` (8) bursts in flight, in-order commits | **done** |
 | 4 | `uet_pds_tracker.sv` | PSN sliding-window scoreboard (parametric `WIN`, 256 in the bridge), cumulative ACK advance | **done** |
 | 4 | `uet_tx_framer.sv` | build + send 64 B UET ACK frames (swap MAC/IP/UDP, SACK bitmap) | **done** |
 | — | `uet_axi_bridge.sv` | top-level structural wrapper | **done** (all six modules wired) |
@@ -322,6 +322,13 @@ guarantees on the wire and formal proves on both sides (§7, DMA counter widths)
     payload, a zero-length packet behind bursts) and stays at 100 % of
     coverable points; the UVM random test's B delay goes up to 48 clocks so
     it fills them too.
+
+15. **`DMA_OUTSTANDING` default 4 → 8** — parameter only: 1 KB payloads now
+    keep 90 % of the link up to B latency 128 (from 28 to 51 B/clk), 256 B
+    and 64 B double at L = 64. `make perf` sweeps N = 1, 4, 8 (195 points,
+    model within 0.44 %); the coverage harness fills all 8 slots, with PSNs
+    0xFFF8.. so every queue entry's PSN bits toggle, and stays at 100 % of
+    coverable points. UVM `tb_top` builds 8. Formal stays at `MAX_OUT = 2`.
 
 ## 5. Open points
 

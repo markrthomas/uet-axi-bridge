@@ -16,7 +16,7 @@ module uet_axi_bridge #(
     parameter int KEEP_W = DATA_W/8,
     // AXI write bursts the DMA keeps in flight (1 = wait for each B before
     // the next AW); see docs/THROUGHPUT.md
-    parameter int DMA_OUTSTANDING = 4
+    parameter int DMA_OUTSTANDING = 8
 ) (
     input  logic                clk,
     input  logic                rst_n,
