@@ -86,7 +86,10 @@ load check uses `gtkwave` + `xvfb` when present. BFMs are hand-rolled (no
 
 **v1 datapath complete (green):** CSR (AXI4-Lite), RX parser (parse + R_Key /
 bounds validation + payload realignment + streaming), AXI4-MM DMA write engine
-(lane placement for unaligned offsets, 4 KB-boundary burst splitting, `wstrb`),
+(lane placement for unaligned offsets, 4 KB-boundary burst splitting, `wstrb`,
+up to `DMA_OUTSTANDING` bursts in flight, pipelined with the parser so every
+packet size runs at the RX-link ceiling while the slots cover the B latency —
+[`docs/THROUGHPUT.md`](docs/THROUGHPUT.md)),
 256-bit PSN scoreboard, and TX ACK framer; CSRs expose the live next-expected
 PSN (`EXP_PSN`) and a commit count; truncated frames are aborted without an
 ACK. `make regress` runs 15 cocotb tests:
@@ -98,22 +101,24 @@ the live-status CSRs, and truncated-frame aborts.
 
 Beyond the fast gate: `make stress` runs seeded random streams against a Python
 golden model, and `make coverage` runs a Verilator `--coverage` C++ harness:
-**100 % of coverable line / branch / toggle points** (5100/5100), with 343
+**100 % of coverable line / branch / toggle points** (5631/5631), with 151
 structurally unreachable points waived in
 [`dv/verilator/coverage_waivers.txt`](dv/verilator/coverage_waivers.txt), each
 with its reason (RTL constant, formal proof or arithmetic bound). Raw: line
-84/87, branch 94/94, toggle 4922/5262. It also writes `coverage.info` (lcov).
+89/92, branch 108/108, toggle 5434/5582. It also writes `coverage.info` (lcov).
 
 `make formal` (`dv/formal/`) proves — unbounded, by k-induction — the CSR's
 AXI4-Lite slave behaviour and register semantics; the PSN scoreboard's
 invariants (exact SACK, never ACKs past an uncommitted PSN, progress,
 out-of-window no-op) for an arbitrary PSN; and the DMA write engine's AXI4
-write-master rules (stability, 4 KB split, WLAST/beat counts, one burst in
-flight, contiguous bursts, one commit per packet after the last B) plus exact
+write-master rules (stability, 4 KB split, AW and W independent with W allowed
+ahead of AW, WLAST/beat counts, the bound on bursts in flight, contiguous
+bursts, one commit per packet after the last B, in order) plus exact
 WSTRB and payload-byte placement with free data; and the RX parser's
 framing and validation (status only on beat 1, mutually exclusive; accept ==
 format incl. IPv4 length & R_Key & 65-bit bounds; descriptor decode; payload
-beat count / TLAST / TKEEP and bytes for whole frames), and that every
+beat count / TLAST / TKEEP and bytes for whole frames; one frame end per
+accepted packet, to the DMA), and that every
 descriptor it emits is ≤ 65475 B for any input — the bound the DMA's 11-bit
 beat / 7-bit burst counters are sized to (the DMA proves them equal to 32-bit
 reference counts across that range).
@@ -126,7 +131,7 @@ payload (now rejected when the IPv4 total length disagrees).
 
 **Truncated frames** (the MAC cuts a frame short of its own headers) are
 aborted: the parser counts the frame's real bytes, and when an accepted frame
-ends short it holds an abort to the DMA, which finishes any burst in flight
+ends short it ends the frame to the DMA with an abort, and the DMA finishes any burst in flight
 with zero-strobe beats, issues no more and skips the commit, so no ACK goes
 out and the sender retransmits; `STATUS.TRUNC_ERR` is set. Proved for any
 frame (`uet_rx_parser_any`, DMA abort properties) and run end to end in

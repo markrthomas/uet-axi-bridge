@@ -7,7 +7,8 @@
 //
 //   * RX AXI4-Stream source: TVALID / TDATA / TKEEP / TLAST held until
 //     accepted; header bytes, lengths and packet sizes otherwise free;
-//   * payload sink: TREADY free (arbitrary back-pressure); enable, dma_busy free;
+//   * payload sink: TREADY free (arbitrary back-pressure); enable and
+//     desc_ready (the DMA can take a descriptor) free;
 //   * MR_BASE / MR_LEN / R_KEY change only while the parser is idle;
 //   * no valid during reset.
 //
@@ -20,7 +21,7 @@ module fv_uet_rx_parser (
     input wire          clk,
     input wire          rst_n,
     input wire          enable,
-    input wire          dma_busy,
+    input wire          desc_ready,
     input wire [63:0]   cfg_mr_base,
     input wire [31:0]   cfg_mr_len,
     input wire [31:0]   cfg_mr_rkey,
@@ -31,14 +32,15 @@ module fv_uet_rx_parser (
     input wire          m_pl_tready
 );
   wire                 s_axis_rx_tready, m_desc_valid, m_pl_tvalid, m_pl_tlast;
-  wire                 rx_pkt_inc, rkey_err, bounds_err, busy;
+  wire                 rx_pkt_inc, rkey_err, bounds_err, trunc_err, busy;
+  wire                 frame_end, frame_abort;
   uet_pkg::wr_desc_t   m_desc;
   wire [8*42-1:0]      m_outer;
   wire [511:0]         m_pl_tdata;
   wire [63:0]          m_pl_tkeep;
 
   uet_rx_parser dut (
-      .clk(clk), .rst_n(rst_n), .enable(enable), .dma_busy(dma_busy),
+      .clk(clk), .rst_n(rst_n), .enable(enable), .desc_ready(desc_ready),
       .cfg_mr_base(cfg_mr_base), .cfg_mr_len(cfg_mr_len), .cfg_mr_rkey(cfg_mr_rkey),
       .s_axis_rx_tdata(s_axis_rx_tdata), .s_axis_rx_tkeep(s_axis_rx_tkeep),
       .s_axis_rx_tvalid(s_axis_rx_tvalid), .s_axis_rx_tready(s_axis_rx_tready),
@@ -46,7 +48,8 @@ module fv_uet_rx_parser (
       .m_desc(m_desc), .m_outer(m_outer), .m_desc_valid(m_desc_valid),
       .m_pl_tdata(m_pl_tdata), .m_pl_tkeep(m_pl_tkeep), .m_pl_tvalid(m_pl_tvalid),
       .m_pl_tready(m_pl_tready), .m_pl_tlast(m_pl_tlast),
-      .rx_pkt_inc(rx_pkt_inc), .rkey_err(rkey_err), .bounds_err(bounds_err), .busy(busy));
+      .rx_pkt_inc(rx_pkt_inc), .rkey_err(rkey_err), .bounds_err(bounds_err),
+      .trunc_err(trunc_err), .busy(busy), .frame_end(frame_end), .frame_abort(frame_abort));
 
   reg f_past_valid = 1'b0;
   always @(posedge clk) f_past_valid <= 1'b1;

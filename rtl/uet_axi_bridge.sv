@@ -83,10 +83,11 @@ module uet_axi_bridge #(
   uet_pkg::wr_desc_t             rx_desc;
   logic                          rx_desc_valid;
   logic [8*uet_pkg::OUTER_LEN-1:0] rx_outer;
-  logic                          dma_busy, dma_issue_busy;
+  logic                          dma_busy, dma_desc_ready;
   logic [DATA_W-1:0]             pl_tdata;
   logic [KEEP_W-1:0]             pl_tkeep;
-  logic                          pl_tvalid, pl_tready, pl_tlast, pl_abort;
+  logic                          pl_tvalid, pl_tready, pl_tlast;
+  logic                          frame_end, frame_abort;
   logic                          commit_valid;
   logic [15:0]                   commit_psn;
 
@@ -134,7 +135,7 @@ module uet_axi_bridge #(
     .clk              (clk),
     .rst_n            (rst_n),
     .enable           (cfg_enable),
-    .dma_busy         (dma_issue_busy),  // admit the next packet once the DMA issue side is free
+    .desc_ready       (dma_desc_ready),  // header beat waits for the DMA's issue side
     .cfg_mr_base      (cfg_mr_base),
     .cfg_mr_len       (cfg_mr_len),
     .cfg_mr_rkey      (cfg_mr_rkey),
@@ -156,7 +157,8 @@ module uet_axi_bridge #(
     .bounds_err       (sts_bounds_err),
     .busy             (rx_busy),
     .trunc_err        (sts_trunc_err),
-    .pl_abort         (pl_abort)
+    .frame_end        (frame_end),
+    .frame_abort      (frame_abort)
   );
 
   // ACTIVE reflects a packet in the parser or a write still in flight
@@ -167,15 +169,15 @@ module uet_axi_bridge #(
     .rst_n         (rst_n),
     .s_desc        (rx_desc),
     .s_desc_valid  (rx_desc_valid),
-    .issue_busy    (dma_issue_busy),
+    .desc_ready    (dma_desc_ready),
     .busy          (dma_busy),
     .s_pl_tdata    (pl_tdata),
     .s_pl_tkeep    (pl_tkeep),
     .s_pl_tvalid   (pl_tvalid),
     .s_pl_tready   (pl_tready),
     .s_pl_tlast    (pl_tlast),
-    .pl_abort      (pl_abort),
-    .frame_open    (rx_busy),
+    .frame_end     (frame_end),
+    .frame_abort   (frame_abort),
     .m_axi_awaddr  (m_axi_awaddr),
     .m_axi_awlen   (m_axi_awlen),
     .m_axi_awsize  (m_axi_awsize),

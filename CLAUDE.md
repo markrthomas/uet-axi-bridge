@@ -72,10 +72,17 @@ input, job `uet_rx_parser_len`), all covers reached. The DMA's counters are
 sized to that contract (11-bit beat, 7-bit burst); its control job proves them
 equal to 32-bit reference counts.
 
-Truncated frames: the parser counts real frame bytes and, for an accepted frame
-that ends short, holds `pl_abort` until the DMA is idle; the DMA zero-fills the
-burst in flight, issues no more and skips the commit (no ACK); `STATUS[3]
-TRUNC_ERR`. Proved for any frame (`uet_rx_parser_any` + DMA abort props).
+Truncated frames: the parser counts real frame bytes and pulses `frame_end`
+with `frame_abort` (= `trunc_err`, `STATUS[3] TRUNC_ERR`) for an accepted frame
+that ends short; the DMA zero-fills the burst in flight, issues no more and
+skips the commit (no ACK). Proved for any frame (`uet_rx_parser_any` + DMA
+abort props).
+
+Parser ↔ DMA pipelining (`docs/THROUGHPUT.md`): a burst starts with AWVALID and
+its first W beat together, AW and W tracked independently; the parser's header
+beat waits only for `desc_ready` (DMA issue side idle); each accepted frame's
+end reaches the DMA as one `frame_end` pulse, kept there as an end token.
+Every size runs at the RX-link ceiling while the slots cover the B latency.
 
 Next (see `docs/PLAN.md`): open points only (spec alignment items).
 
@@ -109,12 +116,14 @@ Next (see `docs/PLAN.md`): open points only (spec alignment items).
   when any bit toggles, so judge coverage from `cov_report.py`'s per-point
   numbers, not the lcov figure.
 - DMA bursts in flight (`DMA_OUTSTANDING`): any AXI slave model must accept
-  AWs while earlier bursts still await B (queue AWs, owe one B per WLAST, in
-  order). Formal runs the DMA at `MAX_OUT = 2` (`FV_OUT` in the harness); the
+  AWs while earlier bursts still await B (queue AWs, in order), and W beats
+  before their AW (buffer W until its AW is queued; owe one B per burst once
+  both are in). Formal runs the DMA at `MAX_OUT = 2` (`FV_OUT` in the harness); the
   "B only when owed" environment assumption lives in the props file, on the
   counter its invariants use. A DMA timing change must update the recurrence
   in `dv/verilator/perf_report.py` and `uet_perf_test` (`make perf` fails
-  otherwise).
+  otherwise). The DMA formal env drives `frame_end` / `frame_abort` the way
+  the parser's proof says it produces them; change the two together.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py`, and both UVM envs build headers in
   `uet_pkt_item::build` — change all of them together.

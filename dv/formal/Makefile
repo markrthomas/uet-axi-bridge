@@ -86,7 +86,9 @@ DEPTH_COV_uet_pds_tracker  := 8
 DEPTH_BMC_uet_axi_dma_wr   := 6
 DEPTH_IND_uet_axi_dma_wr   := 4
 DEPTH_COV_uet_axi_dma_wr   := 12
-DEPTH_BMC_uet_axi_dma_wr_data := 6
+# base case >= its induction depth (2) is all k-induction needs; deeper BMC on
+# the free-payload model is slow (z3 > 25 min at step 5 since W may lead AW)
+DEPTH_BMC_uet_axi_dma_wr_data := 4
 DEPTH_IND_uet_axi_dma_wr_data := 2
 DEPTH_COV_uet_axi_dma_wr_data := 0
 DEPTH_BMC_uet_rx_parser    := 8

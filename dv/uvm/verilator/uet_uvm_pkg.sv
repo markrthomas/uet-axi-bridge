@@ -301,6 +301,7 @@ package uet_uvm_pkg;
     uet_cfg cfg;
     uvm_analysis_port #(wr_beat) beat_ap;
     int max_inflight;                  // most bursts seen in flight at once
+    int n_w_early;                     // W beats accepted before their AW
     int unsigned n_bursts, n_split4k, n_beats, n_zero_strb;
     function new(string name, uvm_component parent);
       super.new(name, parent);
@@ -316,6 +317,9 @@ package uet_uvm_pkg;
       int unsigned b_owed = 0, b_wait = 0, wbeat = 0;
       longint unsigned mcyc = 0;       // clock cycle just sampled
       longint unsigned bdue[$];        // fixed latency: cycle each owed B is due
+      bit [511:0] wq_data[$];          // W beats not yet placed (data ahead of its AW)
+      bit [63:0]  wq_strb[$];
+      bit         wq_last[$];
       bit [63:0] last_end = '1;
       // AXI: a VALID channel that was not accepted holds VALID and its payload
       bit        aw_stall = 0, w_stall = 0;
@@ -328,6 +332,7 @@ package uet_uvm_pkg;
         if (!vif.rst_n) begin
           vif.awready <= 0; vif.wready <= 0; vif.bvalid <= 0;
           q_addr.delete(); q_len.delete(); b_owed = 0; wbeat = 0; bdue.delete();
+          wq_data.delete(); wq_strb.delete(); wq_last.delete();
           aw_stall = 0; w_stall = 0;
           continue;
         end
@@ -351,25 +356,30 @@ package uet_uvm_pkg;
           q_addr.push_back(a0); q_len.push_back(vif.awlen);
           n_bursts++;
         end
-        // ---- W
+        // ---- W: buffered until its AW is there (AXI4 lets write data come
+        // first), then placed into the oldest queued burst
         if (vif.wvalid && vif.wready) begin
-          if (q_addr.size() == 0) `uvm_error("MEM", "W beat with no burst open")
-          else begin
-            wr_beat wb = wr_beat::type_id::create("wb");
-            wb.addr = q_addr[0] + 64 * wbeat; wb.data = vif.wdata; wb.strb = vif.wstrb;
-            beat_ap.write(wb);
-            n_beats++;
-            if (vif.wstrb == '0) n_zero_strb++;
-            if (vif.wlast != (wbeat == int'(q_len[0])))
-              `uvm_error("MEM", $sformatf("WLAST %0b on beat %0d of AWLEN %0d", vif.wlast, wbeat, q_len[0]))
-            if (wbeat == int'(q_len[0])) begin
-              void'(q_addr.pop_front()); void'(q_len.pop_front());
-              wbeat = 0;
-              b_owed++;
-              if (cfg.b_delay_fixed >= 0) bdue.push_back(mcyc + 1 + longint'(cfg.b_delay_fixed));
-            end else wbeat++;
-          end
+          wq_data.push_back(vif.wdata); wq_strb.push_back(vif.wstrb); wq_last.push_back(vif.wlast);
+          if (q_addr.size() == 0) n_w_early++;
         end
+        while (q_addr.size() != 0 && wq_data.size() != 0) begin
+          wr_beat wb = wr_beat::type_id::create("wb");
+          bit wl = wq_last.pop_front();
+          wb.addr = q_addr[0] + 64 * wbeat; wb.data = wq_data.pop_front(); wb.strb = wq_strb.pop_front();
+          beat_ap.write(wb);
+          n_beats++;
+          if (wb.strb == '0) n_zero_strb++;
+          if (wl != (wbeat == int'(q_len[0])))
+            `uvm_error("MEM", $sformatf("WLAST %0b on beat %0d of AWLEN %0d", wl, wbeat, q_len[0]))
+          if (wbeat == int'(q_len[0])) begin
+            void'(q_addr.pop_front()); void'(q_len.pop_front());
+            wbeat = 0;
+            b_owed++;
+            // a burst's B: after its AW and its last W are both in
+            if (cfg.b_delay_fixed >= 0) bdue.push_back(mcyc + 1 + longint'(cfg.b_delay_fixed));
+          end else wbeat++;
+        end
+        if (wq_data.size() > 64) `uvm_error("MEM", "more than a burst of write data ahead of its AW")
         // bursts in flight: AW accepted, B not yet returned
         if (int'(q_addr.size() + b_owed) > max_inflight) max_inflight = q_addr.size() + b_owed;
         // ---- B (in order: one AXI ID)
@@ -649,6 +659,7 @@ package uet_uvm_pkg;
     endfunction
     function void extract_phase(uvm_phase phase);
       sb.cov["axi_max_bursts_in_flight"] = mem.max_inflight;
+      sb.cov["axi_w_before_aw_beats"] = mem.n_w_early;
       sb.cov["axi_bursts"]       = mem.n_bursts;
       sb.cov["axi_4k_or_64beat_splits"] = mem.n_split4k;
       sb.cov["axi_zero_strb_beats"] = mem.n_zero_strb;
@@ -909,40 +920,53 @@ package uet_uvm_pkg;
       s.w[PK_GOOD] = 1;
     endfunction
 
-    // timing recurrence (see perf_report.py): AW of burst k waits for the issue
-    // side (previous burst's W beats, +3 between packets) and for a slot (the
-    // B of burst k-N); B = last W + 1 + latency, the final burst's entry one
-    // S_FIN clock later, in order, one per clock
+    // timing recurrence (see perf_report.py): the frame's header beat waits
+    // for the DMA (idle two clocks after its previous packet's last W);
+    // payload beat w is written no earlier than with RX beat w + 2; a burst
+    // starts with its first W beat once a slot is free (B of burst k-N); B =
+    // burst done + 1 + latency (the final one at least done + 2: S_FIN), in
+    // order, one per clock; the next frame starts the clock after this one's
+    // last payload beat
     function real model_bpc();
       longint stride = (longint'(plen) + 63) / 64 * 64;
+      longint np = (longint'(plen) + 63) / 64;
       longint bq[$];
-      longint t_issue = 0, first_done = 0, last_done = 0;
-      int k = 0;
+      longint f = 0, idle = 0, first_done = 0, last_done = 0;
       for (int i = 0; i < int'(npkt); i++) begin
         longint off = longint'(lane) + longint'(i) * stride;
         longint start = off - off % 64;
         longint tot = (off + longint'(plen) + 63) / 64 - off / 64;
-        longint g = 0;
+        longint g = 0, w = 0, h1, t, frame_end = 0;
+        h1 = (f + 1 > idle) ? f + 1 : idle;
+        t = h1;
         while (g < tot) begin
-          longint a = start + 64 * g, b, at, lw, bt;
+          longint a = start + 64 * g, b, st, bt;
+          int k = bq.size();
           bit fin;
           b = (4096 - a % 4096) / 64;
           if (tot - g < b) b = tot - g;
           if (b > 64) b = 64;
           g += b; fin = (g >= tot);
-          at = t_issue;
-          if (k >= nout && bq[k - nout] + 1 > at) at = bq[k - nout] + 1;
-          lw = at + b;
-          bt = lw + 1 + longint'(blat);
-          if (fin && lw + 2 > bt) bt = lw + 2;
+          st = t + 1;
+          if (k >= nout && bq[k - nout] + 1 > st) st = bq[k - nout] + 1;
+          for (longint j = 0; j < b; j++) begin
+            longint tw = (j == 0) ? st : t + 1;
+            if (w < np && h1 + 1 + w > tw) tw = h1 + 1 + w;
+            t = tw;
+            if (w == np - 1) frame_end = t;
+            w++;
+          end
+          bt = t + 1 + longint'(blat);
+          if (fin && t + 2 > bt) bt = t + 2;
           if (k > 0 && bq[k - 1] + 1 > bt) bt = bq[k - 1] + 1;
-          bq.push_back(bt); k++;
+          bq.push_back(bt);
           if (fin) begin
             if (i == 0) first_done = bt;
             if (i == int'(npkt) - 1) last_done = bt;
-            t_issue = lw + 4;
-          end else t_issue = lw + 1;
+          end
         end
+        idle = t + 2;
+        f = frame_end + 1;
       end
       return real'(npkt - 1) * real'(plen) / real'(last_done - first_done);
     endfunction
