@@ -630,23 +630,25 @@ int main(int argc, char** argv) {
   }
   // ---- several bursts in flight (DMA_OUTSTANDING): long B latency -----------
   // One-beat bursts (64 B packets) with a 64-clock B latency fill every slot;
-  // PSNs 0xFFFC.. wrap so each PSN bit passes through the deeper completion
-  // queue entries. Inside that: a frame cut at 70 B (inside the header, no
+  // PSNs 0xFFF8.. wrap so each PSN bit passes through every completion queue
+  // entry (the deep ones hold 0xFFFC..0xFFFF, later 0x000x). Inside that: a frame cut at 70 B (inside the header, no
   // payload) while no slot is free (abort before the AW), a mid-payload cut
   // (zero-filled final burst, aborted entry), a frame with 130 B after its
   // payload (final entry waits for the frame to close), and a zero-length
   // packet behind bursts in flight (waits for them, keeps commit order).
   {
-    config(MR_BASE, 0x20000, 0xFFFC);
+    config(MR_BASE, 0x20000, 0xFFF8);
     memslv.blat = 64;
     int acks3 = ack_count;
-    uint16_t psn = 0xFFFC;
-    // 3 one-beat packets, then a 64 B packet at lane 32 placed at 0xFE0: its
-    // first beat ends a 4 KB page (burst 1, the 4th slot) and its lane-shift
+    uint16_t psn = 0xFFF8;
+    // DMA_OUTSTANDING - 1 (7) one-beat packets, then a 64 B packet at lane 32
+    // placed at 0xFE0: its first beat ends a 4 KB page (burst 1, the last
+    // free slot) and its lane-shift
     // tail beat opens the next page (burst 2, needs no payload). Cut to 120 B,
     // the frame turns out short after burst 1, while burst 2 waits for a slot:
     // the abort lands before its AW, so burst 2 is never issued.
-    for (int i = 0; i < 3; i++, psn++) rx.push_packet(build_write(psn, RKEY, 64 * i, 64));
+    const int SLOTS = 8;                      // the bridge's DMA_OUTSTANDING default
+    for (int i = 0; i < SLOTS - 1; i++, psn++) rx.push_packet(build_write(psn, RKEY, 64 * i, 64));
     std::vector<uint8_t> edge_cut = build_write(psn, RKEY, 0x0FE0, 64);
     edge_cut.resize(120);
     rx.push_packet(edge_cut);                                  // abort before AW
@@ -669,8 +671,8 @@ int main(int argc, char** argv) {
     drain(40000);
     for (int k = 0; k < 400; k++) tick();
     memslv.blat = -1;
-    check(memslv.max_out >= 4, "four bursts in flight at once");
-    check(ack_count - acks3 == 13 && ack_cums.back() == psn, "in-order commits, no ACK for cut frames");
+    check(memslv.max_out >= (size_t)SLOTS, "every DMA slot in flight at once");
+    check(ack_count - acks3 == 9 + SLOTS && ack_cums.back() == psn, "in-order commits, no ACK for cut frames");
     check(axil_read(CSR_EXP_PSN) == psn, "EXP_PSN after the outstanding-burst run");
     check(mem.count(MR_BASE + 0x3000 + 299) && mem[MR_BASE + 0x3000 + 299] ==
           (uint8_t)((299 * 7 + mid_psn) & 0xFF), "resent packet after a zero-filled abort");

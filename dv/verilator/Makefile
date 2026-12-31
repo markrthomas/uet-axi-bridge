@@ -25,7 +25,7 @@ TRACE_DIR := obj_dir_trace
 TFLAGS    := --cc --exe --build --trace-fst -Wall -Wno-fatal \
              -I$(RTL_DIR) --top-module $(TOP)
 
-PERF_OUTS ?= 1 4
+PERF_OUTS ?= 1 4 8
 PFLAGS    := --cc --exe --build -O3 -Wall -Wno-fatal -CFLAGS -O2 \
              -I$(RTL_DIR) --top-module $(TOP)
 

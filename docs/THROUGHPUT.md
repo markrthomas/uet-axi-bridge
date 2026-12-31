@@ -6,7 +6,8 @@ not the RX link, limited throughput everywhere: ≥ 4 KB payloads got ~50 % of
 the link at a 64-clock B latency.
 
 **What changed.** `uet_axi_dma_wr` now keeps up to `MAX_OUT` bursts in flight
-(`uet_axi_bridge` parameter `DMA_OUTSTANDING`, default **4**). The issue side
+(`uet_axi_bridge` parameter `DMA_OUTSTANDING`, default **8**; it was 4 when
+first built, and the 4-slot numbers are kept below for comparison). The issue side
 (AW / W) moves straight on to the next burst, or the next packet, while
 earlier bursts wait for their B. An in-order completion queue turns each
 packet's final B into its commit.
@@ -26,10 +27,22 @@ packet's final B into its commit.
   (64 B: 18 % of the link at L = 64). Each is a one-beat burst, so 4 slots
   cover only ~4 packets' worth of latency; see "Sizing" below.
 
+**Raising the default to 8** (one 18-bit completion entry per slot, a 4-bit
+in-flight counter) also hides the latency for mid-size packets:
+
+| payload, B latency | 4 slots | 8 slots |
+|---|---|---|
+| 1024 B, L = 128 | 28.25 B/clk | **51.20 B/clk** (1.8×, 90 % of the link) |
+| 256 B, L = 64 | 14.75 B/clk | **29.35 B/clk** (2.0×) |
+| 64 B, L = 64 | 3.86 B/clk | **7.75 B/clk** (2.0×) |
+
+At 8 slots, payloads ≥ 1 KB reach 90–98 % of the link up to L = 128, and
+packets ≥ 4 KB are unchanged (already latency-free at 4).
+
 ## Method
 
 `make perf` builds the Verilator harness (`dv/verilator/sim_main.cpp +perf`)
-twice: `DMA_OUTSTANDING = 1` and `= 4` (`PERF_OUTS`). Each build sweeps:
+three times: `DMA_OUTSTANDING = 1`, `4` and `8` (`PERF_OUTS`). Each build sweeps:
 
 - payload length: 1, 64, 256, 1024, 4096, 9000, 65475 B;
 - start lane: 0 and 32;
@@ -62,7 +75,7 @@ B:      B[k]  = max(a[k] + beats + 1 + L,      latency after the last W
                     B[k-1] + 1)                in order, one per clock
 ```
 
-All 130 points (N = 1 and N = 4) match within 0.44 %. `make perf` fails if any
+All 195 points (N = 1, 4 and 8) match within 0.44 %. `make perf` fails if any
 point leaves the model by more than 1 %, and CI runs it. A configuration the
 model wasn't built for is caught: the N = 4 data checked as if N = 3 misses
 21 points. At N = 1 the recurrence reduces to PR #18's closed form, minus the
@@ -71,8 +84,11 @@ two idle states the old engine spent between packets (`S_B` → `S_DONE` →
 
 The Verilator UVM env's `uet_perf_test` measures independently, with UVM
 agents and the same recurrence in SystemVerilog, for the `DMA_OUTSTANDING`
-that `tb_top` builds. It runs in `make uvm` (4096 B, L = 16) and fails above
-2 % off. Spot checks at N = 4, each matching the model to the reported digit:
+that `tb_top` builds (now 8). It runs in `make uvm` (4096 B, L = 16) and
+fails above 2 % off. Spot checks at N = 8, each matching the model to the
+reported digit: 1024 B / L = 128: 51.20; 256 B / L = 64: 29.71; 64 B /
+L = 128: 4.47; 4096 B lane 32 / L = 128: 58.51. At N = 4 (before the default
+changed):
 
 | payload | lane | L | measured B/clk |
 |---:|---:|---:|---:|
@@ -110,9 +126,19 @@ extra burst whenever the packet then crosses a 4 KB page. For example, 4096 B
 at lane 32 alternates a 64-beat and a 1-beat burst and gets 42.5 B/clk at
 L = 128.
 
+At 8 slots (lane 0), payload B/clk with % of the link ceiling:
+
+| payload | L=16 | L=64 | L=128 |
+|---:|---:|---:|---:|
+| 1 B | 0.20 (40 %) | 0.12 (24 %) | 0.06 (13 %) |
+| 64 B | 12.80 (60 %) | 7.75 (36 %) | 4.01 (19 %) |
+| 256 B | 32.00 (75 %) | 29.35 (69 %) | 15.57 (36 %) |
+| 1024 B | 51.20 (90 %) | 51.20 (90 %) | 51.20 (90 %) |
+| ≥ 4096 B | 60.24–62.78 (96–98 %) | same | same |
+
 The full sweep is in `dv/verilator/perf_<N>.csv` after `make perf`.
-`python3 dv/verilator/perf_report.py dv/verilator/perf_1.csv dv/verilator/perf_4.csv --md`
-prints every point.
+`python3 dv/verilator/perf_report.py dv/verilator/perf_*.csv --md` prints
+every point.
 
 ## Sizing `DMA_OUTSTANDING`
 
@@ -127,10 +153,11 @@ bursts behind it:
 | 1024 B | 2 | 5 | 9 |
 | ≥ 4096 B | 2 | 3 | 4 |
 
-The default of 4 hides up to L = 128 for bulk transfers (≥ 4 KB). Raising it
-costs one 18-bit completion-queue entry per slot, with wider in-flight and
-entry counters. The formal proof runs at 2, and the simulation benches and
-`make perf` at 4 and 1. Small-packet line rate at long latency would also need
+The default of 8 hides up to L = 128 for ≥ 1 KB payloads (4 did it only for
+≥ 4 KB). Each slot costs one 18-bit completion-queue entry, plus a counter bit
+per doubling. The formal proof runs at 2. The simulation benches run at the
+default 8: the harness and the UVM random test fill all 8 slots. `make perf`
+runs at 1, 4 and 8. Small-packet line rate at long latency would also need
 the 3-clock per-packet handoff overlapped (descriptor pipelining) and far more
 slots. It's a separate design point, not pursued.
 
@@ -174,6 +201,6 @@ Verified by:
   its last W beat.
 - **Simulation:** the cocotb directed + random benches, both UVM environments,
   and the C++ harness at 100 % of coverable points.
-- **Fill all four slots:** the harness's outstanding-burst scenario (one-beat
-  bursts with a 64-clock B latency) and the UVM random test (B delay up to 48
-  clocks).
+- **Fill every slot:** the harness's outstanding-burst scenario (one-beat
+  bursts with a 64-clock B latency, all 8 slots) and the UVM random test (B
+  delay up to 48 clocks, reaches 8 on some seeds).

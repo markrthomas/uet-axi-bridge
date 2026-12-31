@@ -17,7 +17,7 @@ module tb_top;
 
   // AXI write bursts the DMA keeps in flight (the bridge's DMA_OUTSTANDING);
   // published to the tests through the config_db
-  localparam int DMA_OUT = 4;
+  localparam int DMA_OUT = 8;
 
   uet_axi_bridge #(.DMA_OUTSTANDING(DMA_OUT)) dut (
     .clk(clk), .rst_n(bus.rst_n),
