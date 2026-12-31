@@ -7,14 +7,15 @@
 //                    DUT-driven handshake (VALID held, payload stable)
 //   uet_tb_pkg       cfg, constrained-random items, agents (AXI4-Lite master,
 //                    RX AXI4-Stream driver/monitor, reactive AXI4 write slave,
-//                    TX ACK monitor), UVM register model + adapter, reference
+//                    TX ACK / NACK monitor), UVM register model + adapter, reference
 //                    model / scoreboard, covergroups, sequences, tests
 //   tb_top           clock, reset, DUT, config_db, run_test()
 //
 // Tests (+UVM_TESTNAME=):
 //   uet_smoke_test   in-order good packets
 //   uet_err_test     every drop / abort kind between good packets
-//   uet_abort_test   truncated frames under W back-pressure (abort mid-burst)
+//   uet_abort_test   truncated frames under W back-pressure (abort mid-burst),
+//                    TX 10 % ready so NACKs queue and drop
 //   uet_rand_test    constrained-random mix, out-of-order PSNs, random
 //                    back-pressure on every channel (+NPKT=<n>)
 //   uet_ral_test     uvm_reg_hw_reset_seq + uvm_reg_bit_bash_seq on the CSRs
@@ -23,7 +24,10 @@
 // lies in its target range and carries its payload byte; every accepted,
 // whole packet is written completely; dropped packets write nothing; the ACK
 // sequence follows the PSN-window model (coalescing allowed, last ACK = final
-// state); AXI burst rules (size, INCR, 4 KB, WLAST); final CSRs via the RAL.
+// state); every NACK is one the model raised (R_Key, bounds, truncated, PSN
+// ahead of the window), in per-reason order, gaps allowed, and NACK_CNT's sent
+// + dropped equals the model's count; AXI burst rules (size, INCR, 4 KB, WLAST);
+// final CSRs via the RAL.
 //
 // Run: make -C dv/uvm/vcs (needs `vcs` on PATH). Research/DV model.
 // =============================================================================
@@ -113,7 +117,8 @@ package uet_tb_pkg;
   localparam int CSR_CTRL = 'h00, CSR_STATUS = 'h04, CSR_MR_BASE_LO = 'h08,
                  CSR_MR_BASE_HI = 'h0C, CSR_MR_LEN = 'h10, CSR_MR_RKEY = 'h14,
                  CSR_BASE_PSN = 'h18, CSR_RX_PKT_CNT = 'h1C, CSR_ID = 'h20,
-                 CSR_EXP_PSN = 'h24, CSR_COMMIT_CNT = 'h28;
+                 CSR_EXP_PSN = 'h24, CSR_COMMIT_CNT = 'h28,
+                 CSR_NACK_CNT = 'h2C;
   localparam bit [31:0] UET_ID = 32'h5545_5401;
   localparam int HDR = 74;
   localparam bit [47:0] PEER_MAC = 48'h02_00_00_00_00_01, OUR_MAC = 48'h02_00_00_00_00_02;
@@ -154,7 +159,7 @@ package uet_tb_pkg;
 
   // ===================================================================== items
   typedef enum { PK_GOOD, PK_BAD_RKEY, PK_OOB, PK_WRAP, PK_IPLEN, PK_TRUNC, PK_LONG,
-                 PK_RUNT, PK_NOTUET, PK_DUP } pk_kind_e;
+                 PK_RUNT, PK_NOTUET, PK_DUP, PK_AHEAD } pk_kind_e;
 
   class uet_pkt_item extends uvm_sequence_item;
     // knobs the sequence sets before randomize()
@@ -177,7 +182,7 @@ package uet_tb_pkg;
       kind dist { PK_GOOD := w_good,
                   [PK_BAD_RKEY : PK_IPLEN] :/ w_err,
                   PK_TRUNC := w_trunc,
-                  [PK_LONG : PK_DUP] :/ w_misc };
+                  [PK_LONG : PK_AHEAD] :/ w_misc };
     }
     constraint c_len   { len <= max_len; len < mr_len;
                          kind == PK_TRUNC -> len > 0; }
@@ -290,13 +295,15 @@ package uet_tb_pkg;
 
   class uet_ctrl_reg extends uvm_reg;
     `uvm_object_utils(uet_ctrl_reg)
-    rand uvm_reg_field enable, soft_reset;
+    rand uvm_reg_field enable, soft_reset, nack_dis;
     function new(string name = "uet_ctrl_reg"); super.new(name, 32, UVM_NO_COVERAGE); endfunction
     function void build();
       enable     = uvm_reg_field::type_id::create("enable");
       soft_reset = uvm_reg_field::type_id::create("soft_reset");
       enable.configure(this, 1, 0, "RW", 0, 0, 1, 1, 0);
       soft_reset.configure(this, 1, 1, "WO", 1, 0, 1, 1, 0);   // self-clearing pulse
+      nack_dis   = uvm_reg_field::type_id::create("nack_dis");
+      nack_dis.configure(this, 1, 2, "RW", 0, 0, 1, 1, 0);
     endfunction
   endclass
 
@@ -321,7 +328,7 @@ package uet_tb_pkg;
     uet_ctrl_reg   ctrl;
     uet_status_reg status;
     uet_reg        mr_base_lo, mr_base_hi, mr_len, mr_rkey, base_psn, rx_pkt_cnt, id,
-                   exp_psn, commit_cnt;
+                   exp_psn, commit_cnt, nack_cnt;
     function new(string name = "uet_reg_block"); super.new(name, UVM_NO_COVERAGE); endfunction
     function uet_reg mk(string n, string acc, uvm_reg_data_t rst, int unsigned off, bit vol = 0);
       uet_reg r = uet_reg::type_id::create(n);
@@ -347,6 +354,7 @@ package uet_tb_pkg;
       id         = mk("id",         "RO", UET_ID, CSR_ID);
       exp_psn    = mk("exp_psn",    "RO", 0, CSR_EXP_PSN, 1);
       commit_cnt = mk("commit_cnt", "RO", 0, CSR_COMMIT_CNT, 1);
+      nack_cnt   = mk("nack_cnt",   "RO", 0, CSR_NACK_CNT, 1);     // [15:0] sent, [31:16] dropped
       // CTRL pulses SOFT_RESET / gates the bridge, STATUS is W1C + live:
       // keep both out of the generic bit-bash
       uvm_resource_db#(bit)::set({"REG::", ctrl.get_full_name()},   "NO_REG_BIT_BASH_TEST", 1, this);
@@ -658,6 +666,11 @@ package uet_tb_pkg;
     wr_beat      beats[$];
     int unsigned beat_epoch[$];
     ack_frame    acks[$];
+    // NACKs: expected PSNs per reason (1 R_Key, 2 bounds, 3 truncated, 4 ahead
+    // of the window), in the order the model raises them; the ones seen
+    ack_frame    nacks[$];
+    bit [15:0]   exp_nk[5][$];
+    int unsigned n_nk_exp;           // since the last soft reset
 
     // ---- functional coverage ---------------------------------------------------
     decision_e   cv_dec;
@@ -680,6 +693,9 @@ package uet_tb_pkg;
       cp_adv : coverpoint cv_adv { bins none = {0}; bins one = {1}; bins gap_fill = {[2:$]}; }
       cp_oow : coverpoint cv_oow;
     endgroup
+    covergroup cg_nack with function sample(int code);
+      cp_code : coverpoint code { bins rkey = {1}; bins bounds = {2}; bins trunc = {3}; bins oow = {4}; }
+    endgroup
     covergroup cg_axi with function sample(bit [7:0] awlen, bit zero_strb);
       cp_awlen : coverpoint awlen { bins single = {0}; bins short_b = {[1:15]};
                                     bins long_b = {[16:62]}; bins max = {63}; }
@@ -690,7 +706,7 @@ package uet_tb_pkg;
       super.new(name, parent);
       rx_imp = new("rx_imp", this); ep_imp = new("ep_imp", this);
       wr_imp = new("wr_imp", this); ack_imp = new("ack_imp", this);
-      cg_pkt = new(); cg_psn = new(); cg_axi = new();
+      cg_pkt = new(); cg_psn = new(); cg_axi = new(); cg_nack = new();
     endfunction
     function void build_phase(uvm_phase phase);
       if (!uvm_config_db#(uet_cfg)::get(this, "", "cfg", cfg)) `uvm_fatal("SB", "no cfg")
@@ -700,6 +716,13 @@ package uet_tb_pkg;
       base = cfg.base_psn;
       foreach (bm[i]) bm[i] = 0;
       n_acc = 0; n_commit = 0; err_rkey = 0; err_bounds = 0; err_trunc = 0;
+      n_nk_exp = 0;
+    endfunction
+
+    function void nack_exp(int code, bit [15:0] psn);
+      exp_nk[code].push_back(psn);
+      n_nk_exp++;
+      cg_nack.sample(code);
     endfunction
 
     function void write_ep(epoch_evt e); cur_epoch++; endfunction
@@ -707,7 +730,10 @@ package uet_tb_pkg;
       beats.push_back(b); beat_epoch.push_back(cur_epoch);
       if (b.first) cg_axi.sample(b.awlen, b.strb == '0);
     endfunction
-    function void write_ack(ack_frame a); acks.push_back(a); endfunction
+    // TX: pds.ctl[7:4] = 3 ACK, 4 NACK
+    function void write_ack(ack_frame a);
+      if (a.d[8*42 + 4 +: 4] == 4'h4) nacks.push_back(a); else acks.push_back(a);
+    endfunction
 
     function bit [127:0] sack();
       bit [127:0] s;
@@ -720,6 +746,7 @@ package uet_tb_pkg;
       int adv = 0;
       cv_oow = !(idx < 256);
       if (!cv_oow) bm[idx] = 1;
+      else if (!idx[15]) nack_exp(4, psn);          // ahead of the window: NACK
       while (adv < 256 && bm[adv]) adv++;
       for (int i = 0; i < 256; i++) bm[i] = (i + adv < 256) ? bm[i + adv] : 1'b0;
       base += 16'(adv);
@@ -750,9 +777,9 @@ package uet_tb_pkg;
       fmt = ({h[12], h[13]} == 16'h0800) && (h[23] == 8'h11) && ({h[36], h[37]} == 16'h12B9) &&
             (h[42] == 8'h12) && (h[50] == 8'h01) && ({17'd0, iplen} == {1'b0, len} + 33'd60);
       if (!fmt)                 begin decide(D_FORMAT); return; end
-      if (rkey != cfg.rkey)     begin decide(D_RKEY); err_rkey = 1; return; end
+      if (rkey != cfg.rkey)     begin decide(D_RKEY); err_rkey = 1; nack_exp(1, psn); return; end
       if ({1'b0, off} + {33'd0, len} > {33'd0, cfg.mr_len})
-                                begin decide(D_BOUNDS); err_bounds = 1; return; end
+                                begin decide(D_BOUNDS); err_bounds = 1; nack_exp(2, psn); return; end
       begin
         pkt_rec p = new();
         p.epoch = fr.epoch; p.addr = cfg.mr_base + off; p.len = len;
@@ -760,7 +787,7 @@ package uet_tb_pkg;
         p.trunc = (len != 0) && (n < HDR + len);
         by_epoch[fr.epoch] = p;
         n_acc++;
-        if (p.trunc) begin err_trunc = 1; decide(D_ABORT, len, off); end
+        if (p.trunc) begin err_trunc = 1; decide(D_ABORT, len, off); nack_exp(3, psn); end
         else begin
           commit(psn);
           decide(len == 0 ? D_ACCEPT_LEN0 : (n > HDR + len ? D_ACCEPT_LONG : D_ACCEPT), len, off);
@@ -822,20 +849,48 @@ package uet_tb_pkg;
         `uvm_error("SB", $sformatf("last ACK is not the final state (cum %0d)", states[$][143:128]))
     endfunction
 
+    // every NACK seen: type NACK, a known reason, to the peer; per reason, its
+    // PSNs are the model's in order with some missing at most (dropped when the
+    // framer's one NACK slot is taken; final_csrs counts those)
+    function void check_nacks();
+      int ptr[5] = '{default: 0};
+      foreach (nacks[k]) begin
+        bit [511:0] d = nacks[k].d;
+        int code = d[8*43 +: 8];
+        bit [15:0] psn = {d[8*46 +: 8], d[8*47 +: 8]};
+        bit found = 0;
+        if (d[8*42 +: 8] != 8'h40) `uvm_error("SB", "NACK PDS type/next-header != 0x40")
+        if ({d[8*0 +: 8], d[8*1 +: 8], d[8*2 +: 8], d[8*3 +: 8], d[8*4 +: 8], d[8*5 +: 8]} != PEER_MAC ||
+            {d[8*30 +: 8], d[8*31 +: 8], d[8*32 +: 8], d[8*33 +: 8]} != PEER_IP ||
+            {d[8*36 +: 8], d[8*37 +: 8]} != PEER_PORT)
+          `uvm_error("SB", "NACK not addressed to the peer")
+        if (code < 1 || code > 4) begin
+          `uvm_error("SB", $sformatf("NACK reason %0d", code))
+          continue;
+        end
+        for (int i = ptr[code]; i < exp_nk[code].size(); i++)
+          if (exp_nk[code][i] == psn) begin ptr[code] = i + 1; found = 1; break; end
+        if (!found)
+          `uvm_error("SB", $sformatf("NACK %0d (reason %0d, PSN %0d) matches no later model NACK", k, code, psn))
+      end
+    endfunction
+
     function void check_phase(uvm_phase phase);
       check_writes();
       check_acks();
+      check_nacks();
     endfunction
 
     function void report_phase(uvm_phase phase);
 `ifdef VERILATOR
       string cov = "covergroups n/a (Verilator)";
 `else
-      string cov = $sformatf("coverage pkt %0.1f%% psn %0.1f%% axi %0.1f%%",
-                             cg_pkt.get_coverage(), cg_psn.get_coverage(), cg_axi.get_coverage());
+      string cov = $sformatf("coverage pkt %0.1f%% psn %0.1f%% axi %0.1f%% nack %0.1f%%",
+                             cg_pkt.get_coverage(), cg_psn.get_coverage(), cg_axi.get_coverage(),
+                             cg_nack.get_coverage());
 `endif
-      `uvm_info("SB", $sformatf("%0d frames, %0d accepted, %0d committed, %0d write beats, %0d ACKs, cum %0d; %s",
-                n_frames, n_acc, n_commit, beats.size(), acks.size(), base, cov), UVM_LOW)
+      `uvm_info("SB", $sformatf("%0d frames, %0d accepted, %0d committed, %0d write beats, %0d ACKs, %0d NACKs (%0d expected), cum %0d; %s",
+                n_frames, n_acc, n_commit, beats.size(), acks.size(), nacks.size(), n_nk_exp, base, cov), UVM_LOW)
     endfunction
   endclass
 
@@ -904,10 +959,12 @@ package uet_tb_pkg;
         start_item(it);
         if (!it.randomize()) `uvm_fatal("SEQ", "packet randomize failed")
         it.rkey = cfg.rkey;
-        it.psn  = (it.kind == PK_DUP) ? next_psn - 16'($urandom_range(300, 1)) : held;
+        it.psn  = (it.kind == PK_DUP)   ? next_psn - 16'($urandom_range(300, 1)) :   // below the window
+                  (it.kind == PK_AHEAD) ? next_psn + 16'($urandom_range(4000, 256)) : // ahead: NACK
+                                          held;
         finish_item(it);
         sent++;
-        if (it.kind inside {PK_BAD_RKEY, PK_OOB, PK_WRAP, PK_IPLEN, PK_NOTUET, PK_RUNT, PK_DUP})
+        if (it.kind inside {PK_BAD_RKEY, PK_OOB, PK_WRAP, PK_IPLEN, PK_NOTUET, PK_RUNT, PK_DUP, PK_AHEAD})
           pending.push_front(held);
         if (it.kind == PK_TRUNC) begin
           uet_pkt_item rt;
@@ -968,16 +1025,21 @@ package uet_tb_pkg;
 
     task final_csrs();
       uvm_status_e st;
-      uvm_reg_data_t rx, cc, ep, sts;
+      uvm_reg_data_t rx, cc, ep, sts, nk;
       env.regmodel.rx_pkt_cnt.read(st, rx);
       env.regmodel.commit_cnt.read(st, cc);
       env.regmodel.exp_psn.read(st, ep);
       env.regmodel.status.read(st, sts);
+      env.regmodel.nack_cnt.read(st, nk);
       if (rx != env.sb.n_acc)     `uvm_error("TEST", $sformatf("RX_PKT_CNT %0d != %0d", rx, env.sb.n_acc))
       if (cc != env.sb.n_commit)  `uvm_error("TEST", $sformatf("COMMIT_CNT %0d != %0d", cc, env.sb.n_commit))
       if (ep != env.sb.base)      `uvm_error("TEST", $sformatf("EXP_PSN %0d != %0d", ep, env.sb.base))
       if (sts[3:0] != {env.sb.err_trunc, env.sb.err_bounds, env.sb.err_rkey, 1'b0})
         `uvm_error("TEST", $sformatf("STATUS 0x%0h != model", sts[3:0]))
+      // NACK_CNT: sent = NACK frames seen, sent + dropped = the model's NACKs
+      if (nk[15:0] != env.sb.nacks.size() || nk[15:0] + nk[31:16] != env.sb.n_nk_exp)
+        `uvm_error("TEST", $sformatf("NACK_CNT sent %0d dropped %0d: %0d NACKs seen, %0d expected",
+                                     nk[15:0], nk[31:16], env.sb.nacks.size(), env.sb.n_nk_exp))
     endtask
 
     task run_phase(uvm_phase phase);
@@ -1034,7 +1096,7 @@ package uet_tb_pkg;
     virtual function void configure();
       cfg.no_backpressure();
       cfg.rx_valid_pct = 40;   // the next frame arrives while the zero-fill beat is held
-      cfg.aw_ready_pct = 50; cfg.w_ready_pct = 25; cfg.tx_ready_pct = 80; cfg.b_delay_max = 6;
+      cfg.aw_ready_pct = 50; cfg.w_ready_pct = 25; cfg.tx_ready_pct = 10; cfg.b_delay_max = 6;   // TX slow: NACKs drop
     endfunction
     virtual function void mix(pkt_mix_seq s);
       s.n = 120; s.max_len = 1200; s.ooo_group = 3; s.w_good = 2; s.w_trunc = 4;

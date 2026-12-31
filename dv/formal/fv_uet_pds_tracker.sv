@@ -12,6 +12,9 @@
 //                        committed (the RUD "don't ACK what you don't have");
 //   * progress         — committing the PSN at base_psn always advances it;
 //   * out-of-window    — duplicates / too-far-ahead commits change nothing;
+//   * NACK (oow_valid) — exactly for a commit ahead of the window (distance
+//                        in [WIN, 2^15)), one cycle later, with its PSN; never
+//                        for a duplicate behind it or after a soft reset;
 //   * ack_valid        — exactly one ACK update per accepted commit;
 //   * soft reset       — reloads base_psn_init with an empty window;
 //   * (in-RTL)         — ack_cum_psn == base_psn, ack_sack == live window,
@@ -43,12 +46,15 @@ module fv_uet_pds_tracker #(
   wire          ack_valid;
   wire [15:0]   ack_cum_psn, base_psn;
   wire [W-1:0]  ack_sack;
+  wire          oow_valid;
+  wire [15:0]   oow_psn;
 
   uet_pds_tracker #(.WIN(W)) dut (
       .clk(clk), .rst_n(rst_n), .soft_reset(soft_reset),
       .base_psn_init(base_psn_init), .commit_valid(commit_valid),
       .commit_psn(commit_psn), .ack_valid(ack_valid),
-      .ack_cum_psn(ack_cum_psn), .ack_sack(ack_sack), .base_psn(base_psn));
+      .ack_cum_psn(ack_cum_psn), .ack_sack(ack_sack), .base_psn(base_psn),
+      .oow_valid(oow_valid), .oow_psn(oow_psn));
 
   // ---- start in reset -------------------------------------------------------
   reg f_past_valid = 1'b0;
@@ -71,8 +77,9 @@ module fv_uet_pds_tracker #(
     else         f_got_raw <= f_got | f_hit;
 
   // previous-cycle snapshot (explicit, see note in fv_uet_csr.sv)
-  reg        p_ok, p_commit, p_soft, p_hit, p_got, p_in, p_c_in, p_at_base;
-  reg [15:0] p_base, p_e, p_init;
+  reg        p_ok, p_commit, p_soft, p_hit, p_got, p_in, p_c_in, p_at_base, p_ahead;
+  reg [15:0] p_base, p_e, p_init, p_cpsn;
+  wire [15:0] f_cd = commit_psn - base_psn;                // commit distance from base
   reg [W-1:0] p_sack;
   always @(posedge clk) begin
     p_ok      <= f_past_valid && rst_n;
@@ -83,6 +90,8 @@ module fv_uet_pds_tracker #(
     p_in      <= f_in;
     p_c_in    <= f_c_in;
     p_at_base <= commit_valid && commit_psn == base_psn;
+    p_ahead   <= commit_valid && f_cd >= 16'(W) && !f_cd[15];
+    p_cpsn    <= commit_psn;
     p_base    <= base_psn;
     p_e       <= f_e;
     p_init    <= base_psn_init;
@@ -98,7 +107,7 @@ module fv_uet_pds_tracker #(
 
     if (p_ok && rst_n) begin
       if (p_soft) begin
-        assert (base_psn == p_init && ack_sack == '0 && !ack_valid);
+        assert (base_psn == p_init && ack_sack == '0 && !ack_valid && !oow_valid);
       end else begin
         assert (ack_valid == p_commit);                    // one ACK per commit
         assert (f_adv <= 16'(W));                          // bounded jump
@@ -109,6 +118,9 @@ module fv_uet_pds_tracker #(
         if (p_at_base) assert (f_adv != 16'd0);
         // out-of-window commit (duplicate / too far ahead) is a no-op
         if (p_commit && !p_c_in) assert (f_adv == 16'd0 && ack_sack == p_sack);
+        // NACK exactly for a commit ahead of the window, with its PSN
+        assert (oow_valid == p_ahead);
+        if (oow_valid) assert (oow_psn == p_cpsn);
       end
     end
   end
@@ -119,6 +131,8 @@ module fv_uet_pds_tracker #(
     cover (ack_valid && ack_sack[2:1] == 2'b11);           // 2 PSNs held beyond a gap
     cover (f_got && f_e == 16'd5);                         // tracked PSN SACKed
     cover (p_commit && !p_c_in);                           // out-of-window commit
+    cover (oow_valid && oow_psn[15] && !base_psn[15]);     // ahead-of-window NACK
+    cover (p_commit && !p_c_in && !oow_valid);             // duplicate: no NACK
     cover (base_psn < p_base);                             // 16-bit PSN wrap
   end
 endmodule

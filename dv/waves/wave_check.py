@@ -65,9 +65,12 @@ GROUPS = [
                             ("m_axi_bvalid", 1), ("m_axi_bready", 1), ("m_axi_bresp", 2)]),
     ("PSN scoreboard", [("commit_valid", 1), ("commit_psn", 16), ("u_pds.base_psn", 16),
                         ("u_pds.bitmap", 256), ("ack_valid", 1), ("ack_cum_psn", 16)]),
-    ("TX ACK stream (bridge -> MAC)", [("u_tx.state", 1), ("m_axis_tx_tvalid", 1),
-                                       ("m_axis_tx_tready", 1), ("m_axis_tx_tlast", 1),
-                                       ("m_axis_tx_tdata", 512)]),
+    ("NACKs", [("nk_valid", 1), ("nk_code", 8), ("nk_psn", 16), ("oow_valid", 1),
+               ("u_tx.nk_v", 1), ("tx_nack_sent", 1), ("tx_nack_drop", 1), ("nk_lost", 1),
+               ("cfg_nack_dis", 1)]),
+    ("TX ACK / NACK stream (bridge -> MAC)", [("u_tx.state", 1), ("u_tx.send_nack", 1),
+                                              ("m_axis_tx_tvalid", 1), ("m_axis_tx_tready", 1),
+                                              ("m_axis_tx_tlast", 1), ("m_axis_tx_tdata", 512)]),
 ]
 
 # test key (= cocotb test name without "test_") -> {signal: minimum activity}
@@ -90,7 +93,9 @@ TESTS = {
     "csr_live_status":    {"s_axil_arvalid": 8, "commit_valid": 3, "u_pds.base_psn": 3,
                            "cfg_soft_reset": 2},
     "rx_truncated_frame": {"sts_trunc_err": 6, "frame_abort": 6, "u_dma.zfill": 1,
-                           "commit_valid": 6, "m_axi_awvalid": 6},
+                           "commit_valid": 6, "m_axi_awvalid": 6, "tx_nack_sent": 6},
+    "nack":               {"nk_valid": 6, "oow_valid": 1, "tx_nack_sent": 4, "tx_nack_drop": 1,
+                           "u_tx.send_nack": 2, "cfg_nack_dis": 1},
     "ooo_delivery":       {"commit_valid": 4, "ack_valid": 4, "m_axis_tx_tvalid": 4,
                            "u_pds.base_psn": 2},
 }
@@ -102,7 +107,8 @@ ALWAYS = {"clk": 10, "rst_n": 1}
 VLT = ("vlt", "TOP." + TOP, "dv/verilator/trace.fst",
        {"s_axil_awvalid": 10, "s_axil_arvalid": 10, "s_axis_rx_tvalid": 30,
         "sts_rkey_err": 1, "sts_bounds_err": 1, "m_axi_awvalid": 30, "m_axi_bvalid": 30,
-        "commit_valid": 30, "ack_valid": 30, "m_axis_tx_tvalid": 30, "cfg_soft_reset": 2})
+        "commit_valid": 30, "ack_valid": 30, "m_axis_tx_tvalid": 30, "cfg_soft_reset": 2,
+        "tx_nack_sent": 30, "tx_nack_drop": 30, "nk_lost": 1, "oow_valid": 4})
 
 
 def dump_path(test):

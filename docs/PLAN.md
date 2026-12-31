@@ -360,6 +360,36 @@ guarantees on the wire and formal proves on both sides (§7, DMA counter widths)
     beat ignoring `desc_ready`. Harness: 4 KB packets under W throttle so the
     7-bit burst counter's top bit toggles; still 100 % of coverable points.
 
+17. **NACKs** (`docs/register_map.md`, TX frame section) — the bridge NACKs
+    R_Key and bounds rejects (addressed to the rejected packet's own sender,
+    with its PSN), truncated frames (`frame_psn` from the parser) and commits
+    ahead of the PSN window (tracker `oow_valid`: written, not recorded; a
+    duplicate behind the window is still only re-ACKed). Frame: the ACK layout
+    with PDS type NACK (`0x40`), the reason in byte 43, the NACKed PSN in
+    bytes 46..47, the live cumulative PSN + SACK. One NACK slot in the framer;
+    a pending NACK goes before a pending ACK; a NACK that finds the slot taken
+    (or loses a same-clock collision with another source) is dropped and
+    counted. CSRs: `CTRL.NACK_DIS` (bit 2, reset 0: NACKs on), `NACK_CNT`
+    (0x2C: `[15:0]` sent, `[31:16]` dropped). The framer now captures each
+    frame's outer header at its start: before, the ACK frame read the live
+    stored header, which an accepted packet can overwrite while TX is stalled
+    (TDATA changed under TVALID: an AXI4-Stream violation, found by the new
+    framer proof). DV: cocotb `test_nack` (16 tests) + truncation NACKs + the
+    stress model's NACK sequence; C++ harness (both NACK counters wrapped, the
+    collision, drops under a held TX; 100 % of coverable points); both UVM
+    envs predict NACKs (new `PK_AHEAD` kind; abort test at 10 % TX ready so
+    NACKs drop; `NACK_CNT` sent + dropped exact); formal: new `uet_tx_framer`
+    job (AXI4-Stream stability, NACK slot taken / dropped / sent exactly once,
+    no lost ACK update, arbitration, header as of the frame's start), tracker
+    OOW NACK exact, parser `frame_psn`, CSR NACK counters and `NACK_DIS`.
+    Mutants caught: frame from the live header (pre-PR behaviour), drop while
+    the slot frees, ACK before a pending NACK, a NACK frame clearing the ACK
+    request, the tracker NACKing duplicates, the drop counter counting one per
+    clock, swapped R_Key / bounds codes (UVM). An extra PSN register in the
+    parser was removed when its mutant survived simulation: the PSN bytes stay
+    in beat 0 (`d0`) for the whole frame, and the proof shows the header
+    decode is the frame's PSN at its end.
+
 ## 5. Open points
 
 - **`UET_UDP_PORT`** — *resolved.* Set to `0x12B9` (4793), the IANA-registered

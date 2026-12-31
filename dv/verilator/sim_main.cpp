@@ -40,8 +40,11 @@ static const uint16_t CSR_CTRL = 0x00, CSR_STATUS = 0x04, CSR_MR_BASE_LO = 0x08,
                       CSR_MR_BASE_HI = 0x0C, CSR_MR_LEN = 0x10,
                       CSR_MR_RKEY = 0x14, CSR_BASE_PSN = 0x18,
                       CSR_RX_PKT_CNT = 0x1C, CSR_ID = 0x20, CSR_EXP_PSN = 0x24,
-                      CSR_COMMIT_CNT = 0x28;
-static const uint32_t CTRL_ENABLE = 1u << 0, CTRL_SOFT_RESET = 1u << 1;
+                      CSR_COMMIT_CNT = 0x28, CSR_NACK_CNT = 0x2C;
+static const uint32_t CTRL_ENABLE = 1u << 0, CTRL_SOFT_RESET = 1u << 1,
+                      CTRL_NACK_DIS = 1u << 2;
+static const uint8_t  PDS_TYPE_ACK = 0x3, PDS_TYPE_NACK = 0x4;
+static const uint8_t  NACK_RKEY = 1, NACK_BOUNDS = 2, NACK_TRUNC = 3, NACK_OOW = 4;
 static const uint32_t STS_RKEY_ERR = 1u << 1, STS_BOUNDS_ERR = 1u << 2,
                       STS_TRUNC_ERR = 1u << 3;
 
@@ -66,6 +69,9 @@ static std::vector<uint16_t> ack_cums;
 static int fail = 0;
 static uint64_t cyc = 0;                 // clock cycles since start
 static std::vector<uint64_t> ack_t;      // cycle of each ACK handshake
+static int nack_count = 0;               // NACK frames, with their code / PSN
+static std::vector<uint8_t>  nack_codes;
+static std::vector<uint16_t> nack_psns;
 
 static void check(bool ok, const char* what) {
   if (!ok) { fprintf(stderr, "CHECK FAILED: %s\n", what); fail = 1; }
@@ -160,17 +166,28 @@ struct MemSlave {
 // ---- TX sink ----------------------------------------------------------------
 struct TxSink {
   bool throttle = false;
+  bool hold = false;          // TREADY low
   uint32_t lfsr = 0x1D2Bu;
   void drive() {
-    bool r = true;
+    bool r = !hold;
     if (throttle) { lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xB400u); r = lfsr & 1; }
     dut->m_axis_tx_tready = r;
   }
   void sample() {
     if (dut->m_axis_tx_tvalid && dut->m_axis_tx_tready) {
+      uint8_t type = wide_byte(dut->m_axis_tx_tdata, 42) >> 4;
       uint16_t cum = (wide_byte(dut->m_axis_tx_tdata, 44) << 8) |
                      wide_byte(dut->m_axis_tx_tdata, 45);
-      ack_cums.push_back(cum); ack_count++; ack_t.push_back(cyc);
+      uint16_t npsn = (wide_byte(dut->m_axis_tx_tdata, 46) << 8) |
+                      wide_byte(dut->m_axis_tx_tdata, 47);
+      uint8_t code = wide_byte(dut->m_axis_tx_tdata, 43);
+      if (type == PDS_TYPE_NACK) {
+        check(code >= NACK_RKEY && code <= NACK_OOW, "NACK reason code 1..4");
+        nack_count++; nack_codes.push_back(code); nack_psns.push_back(npsn);
+      } else {
+        check(type == PDS_TYPE_ACK && code == 0 && npsn == 0, "ACK frame: type 3, no NACK fields");
+        ack_cums.push_back(cum); ack_count++; ack_t.push_back(cyc);
+      }
     }
   }
 };
@@ -710,6 +727,94 @@ int main(int argc, char** argv) {
   check(axil_read(CSR_MR_RKEY) == RKEY, "unaligned write did not land in MR_RKEY");
   axil_write(0xFFC, 0x5A5A5A5Au);                       // top of the CSR space: ignored
   check(axil_read(0xFFC) == 0, "unmapped read returns 0");
+
+  // ---- NACKs ----------------------------------------------------------------
+  // R_Key / bounds rejects (own addressing, all-ones and all-zeros), PSN bits
+  // both ways; ahead-of-window commits (OOW, PSN bits both ways); a tracker
+  // NACK in the same clock as a reject (lost, counted); slot drops under a held
+  // TX; NACK_DIS; and both 16-bit NACK counters wrapped through 0x10000.
+  {
+    auto nack_cnt = [&]() { return axil_read(CSR_NACK_CNT); };
+    auto wait_tx = [&](int n) { for (int k = 0; k < n; k++) tick(); };
+    config(MR_BASE, 0x8000, 0x10);
+    int n0 = nack_count;
+    for (int o = 0; o < 2; o++) {
+      uint64_t mac = o ? 0xFFFFFFFFFFFFull : 0; uint32_t ip = o ? 0xFFFFFFFFu : 0;
+      uint16_t port = o ? 0xFFFF : 0, psn = o ? 0xFFFF : 0x0000;
+      rx.push_packet(build_write(psn, 0xBADu, 0, 64, true, mac, mac, ip, ip, port, port));
+      drain(4000);
+      check(nack_count == n0 + 2 * o + 1 && nack_codes.back() == NACK_RKEY &&
+            nack_psns.back() == psn, "R_Key NACK with the packet's PSN");
+      rx.push_packet(build_write(psn ^ 0x5A5A, RKEY, 0x7FC0, 128, true, mac, mac, ip, ip, port, port));
+      drain(4000);
+      check(nack_count == n0 + 2 * o + 2 && nack_codes.back() == NACK_BOUNDS &&
+            nack_psns.back() == (uint16_t)(psn ^ 0x5A5A), "bounds NACK with the packet's PSN");
+    }
+    // ahead of the window: base 0x10 -> PSNs 0x110 and 0x7FFF; base 0x8000 -> 0xFFFF, 0x8100
+    struct { uint16_t base, psn; } oow[] = {{0x10, 0x110}, {0x10, 0x7FFF}, {0x8000, 0xFFFF}, {0x8000, 0x8100}};
+    for (auto& t : oow) {
+      config(MR_BASE, 0x8000, t.base);
+      int n1 = nack_count;
+      rx.push_packet(build_write(t.psn, RKEY, 0x200, 64));
+      drain(4000);
+      check(nack_count == n1 + 1 && nack_codes.back() == NACK_OOW && nack_psns.back() == t.psn,
+            "OOW NACK for a PSN ahead of the window");
+      check(axil_read(CSR_EXP_PSN) == t.base, "OOW PSN not recorded");
+    }
+    // a reject in the same clock as an OOW commit's NACK: sweep the gap
+    // between the two packets over the whole B-latency window, so one gap lines
+    // the reject's header beat up with the tracker's NACK (it loses: nk_lost).
+    // First with TX free; then with TX held and a NACK waiting in the slot,
+    // where every NACK is dropped — the colliding pair as two drops in one
+    // clock — so the drop count is exact.
+    memslv.blat = 16;
+    for (int held = 0; held < 2; held++) {
+      config(MR_BASE, 0x8000, 0x10);
+      if (held) {
+        tx.hold = true;
+        rx.push_packet(build_write(0x300, 0xBADu, 0, 64));   // takes the slot
+        wait_tx(200);
+      }
+      for (int gap = 0; gap < 48; gap++) {
+        rx.push_packet(build_write(0x200, RKEY, 0x400, 64));
+        for (int k = 0; k < gap; k++) tick();
+        rx.push_packet(build_write(0x300, 0xBADu, 0, 64));
+        if (held) wait_tx(400); else drain(4000);
+      }
+      if (held) {
+        check((nack_cnt() >> 16) == 2 * 48 && (nack_cnt() & 0xFFFF) == 0,
+              "TX held: every NACK behind the waiting one dropped and counted");
+        tx.hold = false;
+        drain(4000);
+      } else {
+        check((nack_cnt() >> 16) >= 1, "collisions / adjacent NACKs dropped and counted");
+      }
+    }
+    memslv.blat = -1;
+    // NACK_DIS: no NACK, nothing counted
+    config(MR_BASE, 0x8000, 0x10);
+    axil_write(CSR_CTRL, CTRL_ENABLE | CTRL_NACK_DIS);
+    check(axil_read(CSR_CTRL) == (CTRL_ENABLE | CTRL_NACK_DIS), "CTRL.NACK_DIS reads back");
+    int n2 = nack_count;
+    rx.push_packet(build_write(1, 0xBADu, 0, 64));
+    drain(4000);
+    check(nack_count == n2 && nack_cnt() == 0, "NACK_DIS: no NACK sent or dropped");
+    axil_write(CSR_CTRL, CTRL_ENABLE);
+    // both counters through 2^16: rejects with TX free (sent), then with TX
+    // held (one waits, every other one is dropped)
+    std::vector<uint8_t> bad = build_write(2, 0xBADu, 0, 0);   // 2-beat frame
+    for (int i = 0; i < 65537; i++) { rx.push_packet(bad); if ((i & 255) == 255) drain(200000); }
+    drain(200000);
+    check((nack_cnt() & 0xFFFF) == 1, "NACK sent count wrapped through 0x10000");
+    tx.hold = true;
+    for (int i = 0; i < 65538; i++) { rx.push_packet(bad); if ((i & 255) == 255) wait_tx(2000); }
+    wait_tx(4000);
+    check((nack_cnt() >> 16) == 1, "NACK drop count wrapped through 0x10000");
+    int n3 = nack_count;
+    tx.hold = false;
+    drain(4000);
+    check(nack_count == n3 + 1 && (nack_cnt() & 0xFFFF) == 2, "the held NACK goes out on release");
+  }
 
   check(ack_count > 0, "TX framer emitted ACKs");
   check(burst_count > 0, "AXI write bursts observed");

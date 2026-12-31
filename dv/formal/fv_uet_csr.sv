@@ -14,8 +14,10 @@
 //     otherwise, CTRL.soft_reset is a 1-cycle pulse, reads return the value
 //     the register held when the read was accepted (ID, live EXP_PSN,
 //     unmapped -> 0); RX_PKT_CNT / COMMIT_CNT count each pulse once, clear
-//     on soft reset and read back exactly (checked inside uet_csr.sv, which
-//     can see the counters).
+//     on soft reset and read back exactly; NACK_CNT's two 16-bit halves count
+//     NACKs sent (one per pulse) and dropped (0..2 a cycle), wrap, clear on
+//     soft reset and read back exactly (counters checked inside uet_csr.sv,
+//     which can see them); CTRL.NACK_DIS is a plain RW bit.
 //
 // Run by dv/formal/Makefile (BMC + k-induction + cover). Research/DV model.
 // =============================================================================
@@ -40,12 +42,14 @@ module fv_uet_csr (
     input  wire        sts_bounds_err,
     input  wire        sts_trunc_err,
     input  wire        sts_commit_inc,
+    input  wire        sts_nack_sent,
+    input  wire [1:0]  sts_nack_drop,
     input  wire [15:0] sts_exp_psn
 );
   wire        awready, wready, bvalid, arready, rvalid;
   wire [1:0]  bresp, rresp;
   wire [31:0] rdata;
-  wire        cfg_enable, cfg_soft_reset;
+  wire        cfg_enable, cfg_soft_reset, cfg_nack_dis;
   wire [63:0] cfg_mr_base;
   wire [31:0] cfg_mr_len, cfg_mr_rkey;
   wire [15:0] cfg_base_psn;
@@ -58,13 +62,14 @@ module fv_uet_csr (
       .s_axil_bready(bready), .s_axil_araddr(araddr), .s_axil_arvalid(arvalid),
       .s_axil_arready(arready), .s_axil_rdata(rdata), .s_axil_rresp(rresp),
       .s_axil_rvalid(rvalid), .s_axil_rready(rready),
-      .cfg_enable(cfg_enable), .cfg_soft_reset(cfg_soft_reset),
+      .cfg_enable(cfg_enable), .cfg_soft_reset(cfg_soft_reset), .cfg_nack_dis(cfg_nack_dis),
       .cfg_mr_base(cfg_mr_base), .cfg_mr_len(cfg_mr_len),
       .cfg_mr_rkey(cfg_mr_rkey), .cfg_base_psn(cfg_base_psn),
       .sts_busy(sts_busy), .sts_rx_pkt_inc(sts_rx_pkt_inc),
       .sts_rkey_err(sts_rkey_err), .sts_bounds_err(sts_bounds_err),
       .sts_trunc_err(sts_trunc_err),
-      .sts_commit_inc(sts_commit_inc), .sts_exp_psn(sts_exp_psn));
+      .sts_commit_inc(sts_commit_inc), .sts_nack_sent(sts_nack_sent),
+      .sts_nack_drop(sts_nack_drop), .sts_exp_psn(sts_exp_psn));
 
   // ---- start in reset -------------------------------------------------------
   reg f_past_valid = 1'b0;
@@ -142,7 +147,7 @@ module fv_uet_csr (
     // reset values
     if (!$past(rst_n)) begin
       assert (!awready && !wready && !bvalid && !arready && !rvalid);
-      assert (!cfg_enable && !cfg_soft_reset);
+      assert (!cfg_enable && !cfg_soft_reset && !cfg_nack_dis);
       assert (cfg_mr_base == 64'd0 && cfg_mr_len == 32'd0 &&
               cfg_mr_rkey == 32'd0 && cfg_base_psn == 16'd0);
     end else begin
@@ -181,15 +186,17 @@ module fv_uet_csr (
       if ($past(wr_fire) && $past(awaddr) == uet_pkg::CSR_CTRL && $past(wstrb[0])) begin
         assert (cfg_enable == $past(wdata[0]));
         assert (cfg_soft_reset == $past(wdata[1]));
+        assert (cfg_nack_dis == $past(wdata[2]));
       end else begin
         assert (cfg_enable == $past(cfg_enable));
+        assert (cfg_nack_dis == $past(cfg_nack_dis));
         assert (!cfg_soft_reset);
       end
 
       // read data = register value at the cycle the read was accepted
       if (rvalid && !$past(rvalid)) begin
         case (f_araddr)
-          uet_pkg::CSR_CTRL:       begin assert (rdata == {31'd0, $past(cfg_enable)}); end
+          uet_pkg::CSR_CTRL:       begin assert (rdata == {29'd0, $past(cfg_nack_dis), 1'b0, $past(cfg_enable)}); end
           uet_pkg::CSR_MR_BASE_LO: begin assert (rdata == $past(cfg_mr_base[31:0])); end
           uet_pkg::CSR_MR_BASE_HI: begin assert (rdata == $past(cfg_mr_base[63:32])); end
           uet_pkg::CSR_MR_LEN:     begin assert (rdata == $past(cfg_mr_len)); end
@@ -198,7 +205,8 @@ module fv_uet_csr (
           uet_pkg::CSR_ID:         begin assert (rdata == uet_pkg::UET_ID_VALUE); end
           uet_pkg::CSR_EXP_PSN:    begin assert (rdata == {16'd0, $past(sts_exp_psn)}); end
           // counters: checked in uet_csr.sv (`ifdef FORMAL), which sees them
-          uet_pkg::CSR_STATUS, uet_pkg::CSR_RX_PKT_CNT, uet_pkg::CSR_COMMIT_CNT: ;
+          uet_pkg::CSR_STATUS, uet_pkg::CSR_RX_PKT_CNT, uet_pkg::CSR_COMMIT_CNT,
+          uet_pkg::CSR_NACK_CNT: ;
           default:                 begin assert (rdata == 32'd0); end
         endcase
       end
@@ -217,6 +225,8 @@ module fv_uet_csr (
     cover (r_hs && f_araddr == uet_pkg::CSR_COMMIT_CNT && rdata == 32'd2); // 2 commits read
     cover (f_nwr == 3'd2 && r_hs);                             // 2 writes then a read
     cover ($past(bvalid && !bready) && b_hs);                  // B back-pressured
+    cover (r_hs && f_araddr == uet_pkg::CSR_NACK_CNT && rdata == {16'd2, 16'd1}); // NACKs read
+    cover (cfg_nack_dis);                                      // NACK_DIS set
   end
 endmodule
 `default_nettype wire

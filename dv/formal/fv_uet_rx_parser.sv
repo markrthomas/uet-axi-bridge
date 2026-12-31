@@ -34,6 +34,7 @@ module fv_uet_rx_parser (
   wire                 s_axis_rx_tready, m_desc_valid, m_pl_tvalid, m_pl_tlast;
   wire                 rx_pkt_inc, rkey_err, bounds_err, trunc_err, busy;
   wire                 frame_end, frame_abort;
+  wire [15:0]          frame_psn;
   uet_pkg::wr_desc_t   m_desc;
   wire [8*42-1:0]      m_outer;
   wire [511:0]         m_pl_tdata;
@@ -49,7 +50,8 @@ module fv_uet_rx_parser (
       .m_pl_tdata(m_pl_tdata), .m_pl_tkeep(m_pl_tkeep), .m_pl_tvalid(m_pl_tvalid),
       .m_pl_tready(m_pl_tready), .m_pl_tlast(m_pl_tlast),
       .rx_pkt_inc(rx_pkt_inc), .rkey_err(rkey_err), .bounds_err(bounds_err),
-      .trunc_err(trunc_err), .busy(busy), .frame_end(frame_end), .frame_abort(frame_abort));
+      .trunc_err(trunc_err), .busy(busy), .frame_end(frame_end), .frame_abort(frame_abort),
+      .frame_psn(frame_psn));
 
   reg f_past_valid = 1'b0;
   always @(posedge clk) f_past_valid <= 1'b1;

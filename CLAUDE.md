@@ -32,9 +32,9 @@ metrics/    dv-swarm-kit collector + dashboard (metrics.json repo-owned; metrics
 | `make regress` | `lint` + `sim` — the fast CI gate |
 | `make stress` | randomized cocotb bench vs. a Python golden model (`dv/cocotb/test_uet_stress.py`) |
 | `make coverage` | Verilator `--coverage` C++ harness (`dv/verilator/`) → `coverage.info` (lcov) + `cov_report.py`: 100 % of coverable line/branch/toggle points, waivers in `dv/verilator/coverage_waivers.txt`; fails on a stale or unmatched waiver |
-| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (whole frames + any frame + length bound) (`dv/formal/`) |
+| `make formal` | yosys-smtbmc + z3: BMC + k-induction + cover on `uet_csr`, `uet_pds_tracker`, `uet_axi_dma_wr` (control + data jobs), `uet_rx_parser` (whole frames + any frame + length bound), `uet_tx_framer` (`dv/formal/`) |
 | `make waves` / `make wave-<t>` | cocotb `test_<t>` with a VCD dump (`dv/cocotb/wave_build/test_<t>.vcd`), checked against `dv/waves/<t>.gtkw`, GTKWave opened if `DISPLAY` (`waves` = `ooo_delivery`) |
-| `make wave-check-all` | dump + check all 15 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
+| `make wave-check-all` | dump + check all 16 sessions, no GUI (headless GTKWave load if `gtkwave` + `xvfb-run`) |
 | `make trace` | Verilator harness with `--trace-fst` → `dv/verilator/trace.fst`, checked vs `dv/waves/vlt.gtkw` |
 | `make perf` | throughput sweep (payload × start lane × B latency) in the Verilator harness at `DMA_OUTSTANDING` = 1, 4 and 8 (`PERF_OUTS`) → `dv/verilator/perf_<N>.csv`; `perf_report.py` fails if any point leaves the DMA timing recurrence by > 1 % (`docs/THROUGHPUT.md`) |
 | `make uvm` | UVM env on Verilator ≥ 5.030 + Accellera uvm-core (`dv/uvm/verilator`, smoke/err/abort/perf/rand × `SEEDS`) |
@@ -46,11 +46,11 @@ metrics/    dv-swarm-kit collector + dashboard (metrics.json repo-owned; metrics
 
 ## Status (v1 datapath complete)
 
-Done and green (`make regress`, 15 cocotb tests): `uet_pkg`, `uet_csr`
+Done and green (`make regress`, 16 cocotb tests): `uet_pkg`, `uet_csr`
 (AXI4-Lite), `uet_rx_parser` (parse + validation + realign + payload stream),
 `uet_axi_dma_wr` (AXI4-MM write: lane placement, 4 KB split, `wstrb`,
 up to `DMA_OUTSTANDING` = 8 bursts in flight, in-order commits), `uet_pds_tracker` (256-bit PSN scoreboard), `uet_tx_framer`
-(ACK frames), and the top wiring all six. Verified: CSR, RX validation, in-order
+(ACK / NACK frames), and the top wiring all six. Verified: CSR, RX validation, in-order
 placement (1 B–1000 B), unaligned offsets, 4 KB split, backpressure, in-order
 ACK + address swap, out-of-order delivery (PSN 3→1→4→2), wrapping-offset bounds
 error, IPv4/SES length mismatch, live-status CSRs (`EXP_PSN`, `COMMIT_CNT`), truncated-frame abort (3 cut points,
@@ -83,6 +83,13 @@ its first W beat together, AW and W tracked independently; the parser's header
 beat waits only for `desc_ready` (DMA issue side idle); each accepted frame's
 end reaches the DMA as one `frame_end` pulse, kept there as an end token.
 Every size runs at the RX-link ceiling while the slots cover the B latency.
+
+NACKs (`docs/register_map.md`, TX frame section): R_Key / bounds rejects (to
+the rejected packet's own sender), truncated frames and PSNs ahead of the
+window get a NACK (reason code + PSN); one NACK slot in the framer, a pending
+NACK before a pending ACK, a NACK that finds the slot taken is dropped and
+counted (`NACK_CNT` 0x2C); `CTRL.NACK_DIS` (bit 2) turns them off. The framer
+captures each frame's header at its start (TDATA stable under TREADY low).
 
 Next (see `docs/PLAN.md`): open points only (spec alignment items).
 
@@ -124,6 +131,11 @@ Next (see `docs/PLAN.md`): open points only (spec alignment items).
   in `dv/verilator/perf_report.py` and `uet_perf_test` (`make perf` fails
   otherwise). The DMA formal env drives `frame_end` / `frame_abort` the way
   the parser's proof says it produces them; change the two together.
+- TX monitors (cocotb `AxisTxMonitor`, the C++ `TxSink`, both UVM scoreboards)
+  split frames by `pds.ctl[7:4]` (3 ACK, 4 NACK): count ACKs only as ACKs. A
+  UVM env can't predict NACK drops (random TREADY) or the order across
+  reasons (an OOW NACK comes at commit time), so it checks per-reason order
+  with gaps allowed and `NACK_CNT` sent + dropped == the model's count.
 - Header field offsets live once in `rtl/uet_pkg.sv`; the Python side mirrors
   them in `dv/cocotb/bfm.py`, and both UVM envs build headers in
   `uet_pkt_item::build` — change all of them together.

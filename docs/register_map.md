@@ -27,6 +27,7 @@ are accepted (`OKAY`) and have no effect.
 | `0x20` | `ID`         | RO     | `0x55455401` | Block ID / version: ASCII `"UET"` + version `0x01` |
 | `0x24` | `EXP_PSN`    | RO     | `0x0000_0000` | Live next-expected PSN (cumulative ACK point), `[15:0]` |
 | `0x28` | `COMMIT_CNT` | RO     | `0x0000_0000` | Count of packets fully written to memory (each one ACKed) |
+| `0x2C` | `NACK_CNT`   | RO     | `0x0000_0000` | `[15:0]` NACK frames sent, `[31:16]` NACKs dropped |
 
 \* `STATUS` error bits are **write-1-to-clear**: writing a `1` to a sticky error
 bit clears it; writing `0` leaves it unchanged. `STATUS[0]` (`ACTIVE`) is
@@ -40,7 +41,8 @@ read-only and ignores writes.
 |--------|--------------|-------------|
 | `[0]`  | `ENABLE`     | `1` = bridge accepts and processes RX packets. `0` = RX back-pressured/idle. |
 | `[1]`  | `SOFT_RESET` | Write `1` to clear the PSN scoreboard, counters and sticky errors. Self-clearing (reads back `0`). |
-| `[31:2]` | reserved   | Writes ignored, reads `0`. |
+| `[2]`  | `NACK_DIS`   | `1` = send no NACKs (and count none). Reset `0`: NACKs on. |
+| `[31:3]` | reserved   | Writes ignored, reads `0`. |
 
 ### `STATUS` (`0x04`)
 
@@ -97,6 +99,15 @@ Count of packets whose payload has been fully written (last write response
 received) and committed to the scoreboard; each one produces an ACK. Differs
 from `RX_PKT_CNT` while a packet is still being written. Cleared by
 `CTRL.SOFT_RESET`.
+
+### `NACK_CNT` (`0x2C`, RO)
+
+`[15:0]`: NACK frames sent on TX. `[31:16]`: NACKs dropped because the TX
+framer's one NACK slot was taken, either by a NACK still waiting for TX, or by
+a parser NACK in the same clock as a tracker (out-of-window) one. A dropped NACK
+leaves the sender's retransmit timeout to recover. Both halves wrap at 2^16.
+Cleared by `CTRL.SOFT_RESET`. NACKs suppressed by `CTRL.NACK_DIS` count in
+neither half.
 
 ---
 
@@ -178,8 +189,52 @@ with Ethernet/IP/UDP framing.
   at beat 1, before the frame's end is seen. If the frame then ends short of
   `74 + ses.length` bytes (the MAC cut it), the parser aborts the packet: the
   DMA completes any burst in flight with zero-strobe beats, issues no more,
-  and skips the commit (no ACK); `TRUNC_ERR` is set. `RX_PKT_CNT` still counts
-  the packet (it was accepted at beat 1); `COMMIT_CNT` does not.
+  and skips the commit (no ACK, a `NACK_TRUNC` instead); `TRUNC_ERR` is set.
+  `RX_PKT_CNT` still counts the packet (it was accepted at beat 1);
+  `COMMIT_CNT` does not.
+- NACKs are a modeled subset: four reason codes, one pending NACK, no NACK
+  rate limiting or retransmit request for gaps (the SACK covers gaps).
+
+---
+
+## TX ACK / NACK frame (64 B, one TLAST beat)
+
+The bridge answers on its TX AXI4-Stream with one 64-byte frame per ACK or
+NACK. The outer headers answer the peer: the stored outer header of the last
+accepted packet (single PDC), or for an R_Key / bounds NACK the rejected
+packet's own. The header is captured when the frame starts and held, with
+TDATA, until TREADY.
+
+| Offset | Size | Field | ACK | NACK |
+|--------|------|-------|-----|------|
+| 0  | 6  | `eth.dst_mac` | answered `eth.src_mac` | same |
+| 6  | 6  | `eth.src_mac` | answered `eth.dst_mac` | same |
+| 12 | 2  | `eth.ethertype` | `0x0800` | same |
+| 14 | 20 | IPv4 | answered header, `ver_ihl 0x45`, `total_len 50`, `ttl 64`, proto UDP, checksum 0, src/dst IP swapped | same |
+| 34 | 8  | UDP | ports swapped, length 30, checksum 0 | same |
+| 42 | 1  | `pds.ctl` | `0x30` (type ACK, no next header) | `0x40` (type NACK) |
+| 43 | 1  | `pds.flags` | `0` | NACK reason (below) |
+| 44 | 2  | cumulative PSN | next expected PSN (`EXP_PSN`) | same, live |
+| 46 | 2  | NACKed PSN | `0` | the PSN being NACKed |
+| 48 | 16 | SACK | window bits 0..127 (bit *j* = `cum + j` received; bit 0 always 0) | same |
+
+NACK reasons (`uet_pkg::NACK_*`):
+
+| Code | Name | When | The packet |
+|------|------|------|-----------|
+| `1` | `NACK_RKEY`   | `ses.rkey != MR_RKEY` (beat 1) | dropped |
+| `2` | `NACK_BOUNDS` | `ses.offset + ses.length > MR_LEN` (beat 1) | dropped |
+| `3` | `NACK_TRUNC`  | accepted frame ended short (`TRUNC_ERR`) | aborted, not committed |
+| `4` | `NACK_OOW`    | committed with a PSN ahead of the scoreboard window (`PSN - EXP_PSN` in `[256, 2^15)`) | written, not recorded |
+
+Format drops (not UET, IPv4 length mismatch) and runts get no NACK; a duplicate
+behind the window is re-ACKed, not NACKed.
+
+ACKs coalesce (the newest scoreboard state is sent); NACKs are events. One
+NACK waits at a time: a pending NACK goes out before a pending ACK (an ACK
+already on the bus stays there), and a NACK that finds the slot taken is
+dropped and counted in `NACK_CNT[31:16]`. A NACK frame doesn't consume the
+pending ACK: it still follows.
 
 See `rtl/uet_pkg.sv` for the bit-accurate SystemVerilog structs and the
 authoritative constant values.

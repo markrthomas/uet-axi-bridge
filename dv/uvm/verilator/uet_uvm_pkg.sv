@@ -8,11 +8,12 @@
 //   rx_agent     AXI4-Stream frame driver (random gaps) + monitor
 //   mem_agent    reactive AXI4 write slave: random AW/W/B back-pressure,
 //                burst legality checks (size, INCR, 4 KB, WLAST), beat monitor
-//   tx_agent     ACK monitor with random TREADY
+//   tx_agent     ACK / NACK monitor with random TREADY
 //   uet_sb       reference model + scoreboard: parser checks (format incl.
 //                IPv4 length, R_Key, 65-bit bounds, truncation), the 256-entry
 //                PSN window, every strobed write byte (owner packet, range,
 //                value), completeness, ACK sequence (coalescing allowed),
+//                NACKs (per-reason order, gaps for drops; NACK_CNT exact),
 //                final CSRs
 //   tests        uet_smoke_test, uet_err_test, uet_rand_test
 //
@@ -27,7 +28,8 @@ package uet_uvm_pkg;
   localparam int CSR_CTRL = 'h00, CSR_STATUS = 'h04, CSR_MR_BASE_LO = 'h08,
                  CSR_MR_BASE_HI = 'h0C, CSR_MR_LEN = 'h10, CSR_MR_RKEY = 'h14,
                  CSR_BASE_PSN = 'h18, CSR_RX_PKT_CNT = 'h1C, CSR_ID = 'h20,
-                 CSR_EXP_PSN = 'h24, CSR_COMMIT_CNT = 'h28;
+                 CSR_EXP_PSN = 'h24, CSR_COMMIT_CNT = 'h28,
+                 CSR_NACK_CNT = 'h2C;
   localparam int unsigned UET_ID = 32'h5545_5401;
   localparam int HDR = 74;                         // prologue bytes
   localparam bit [47:0] PEER_MAC = 48'h02_00_00_00_00_01, OUR_MAC = 48'h02_00_00_00_00_02;
@@ -63,7 +65,7 @@ package uet_uvm_pkg;
 
   // ====================================================================== items
   typedef enum { PK_GOOD, PK_BAD_RKEY, PK_OOB, PK_WRAP, PK_IPLEN, PK_TRUNC, PK_LONG,
-                 PK_RUNT, PK_NOTUET, PK_DUP } pk_kind_e;
+                 PK_RUNT, PK_NOTUET, PK_DUP, PK_AHEAD } pk_kind_e;
 
   // One RX frame to send. The bytes come from build(); the scoreboard decodes
   // what the monitor saw on the wire, not these fields.
@@ -469,6 +471,11 @@ package uet_uvm_pkg;
     wr_beat      beats[$];
     int unsigned beat_epoch[$];
     ack_frame    acks[$];
+    // NACKs: expected PSNs per reason code (1 R_Key, 2 bounds, 3 truncated,
+    // 4 ahead of the window), in the order the model raises them; the ones seen
+    ack_frame    nacks[$];
+    bit [15:0]   exp_nk[5][$];
+    int unsigned n_nk_exp;           // since the last soft reset
     // coverage counters
     int unsigned cov[string];
 
@@ -486,13 +493,23 @@ package uet_uvm_pkg;
       base = cfg.base_psn;
       foreach (bm[i]) bm[i] = 0;
       n_acc = 0; n_commit = 0; err_rkey = 0; err_bounds = 0; err_trunc = 0;
+      n_nk_exp = 0;
+    endfunction
+
+    function void nack_exp(int code, bit [15:0] psn);
+      exp_nk[code].push_back(psn);
+      n_nk_exp++;
+      bump($sformatf("nack_code%0d", code));
     endfunction
 
     function void bump(string k); cov[k] = cov.exists(k) ? cov[k] + 1 : 1; endfunction
 
     function void write_ep(epoch_evt e); cur_epoch++; endfunction
     function void write_wr(wr_beat b);   beats.push_back(b); beat_epoch.push_back(cur_epoch); endfunction
-    function void write_ack(ack_frame a); acks.push_back(a); endfunction
+    // TX: pds.ctl[7:4] = 3 ACK, 4 NACK
+    function void write_ack(ack_frame a);
+      if (a.d[8*42 + 4 +: 4] == 4'h4) nacks.push_back(a); else acks.push_back(a);
+    endfunction
 
     function bit [127:0] sack();
       bit [127:0] s;
@@ -503,7 +520,9 @@ package uet_uvm_pkg;
     function void commit(bit [15:0] psn);
       bit [15:0] idx = psn - base;
       int adv = 0;
-      if (idx < 256) bm[idx] = 1; else bump("psn_out_of_window");
+      if (idx < 256) bm[idx] = 1;
+      else if (!idx[15]) nack_exp(4, psn);          // ahead of the window: NACK
+      else bump("psn_behind_window");               // duplicate: re-ACK only
       while (adv < 256 && bm[adv]) adv++;
       if (adv > 1) bump("psn_gap_released");
       for (int i = 0; i < 256; i++) bm[i] = (i + adv < 256) ? bm[i + adv] : 1'b0;
@@ -533,8 +552,8 @@ package uet_uvm_pkg;
       rk  = (rkey == cfg.rkey);
       bd  = ({1'b0, off} + {33'd0, len}) <= {33'd0, cfg.mr_len};
       if (!fmt)      begin bump("drop_format"); return; end
-      if (!rk)       begin bump("drop_rkey"); err_rkey = 1; return; end
-      if (!bd)       begin bump("drop_bounds"); err_bounds = 1; return; end
+      if (!rk)       begin bump("drop_rkey"); err_rkey = 1; nack_exp(1, psn); return; end
+      if (!bd)       begin bump("drop_bounds"); err_bounds = 1; nack_exp(2, psn); return; end
       begin
         pkt_rec p = new();
         p.epoch = fr.epoch; p.addr = cfg.mr_base + off; p.len = len;
@@ -542,7 +561,7 @@ package uet_uvm_pkg;
         p.trunc = (len != 0) && (n < HDR + len);
         by_epoch[fr.epoch] = p;
         n_acc++;
-        if (p.trunc) begin bump("abort_truncated"); err_trunc = 1; end
+        if (p.trunc) begin bump("abort_truncated"); err_trunc = 1; nack_exp(3, psn); end
         else begin
           commit(psn);
           bump(len == 0 ? "accept_len0" : (n > HDR + len ? "accept_long_frame" : "accept"));
@@ -611,25 +630,57 @@ package uet_uvm_pkg;
       if (acks.size() < states.size()) bump("acks_coalesced");
     endfunction
 
+    // every NACK seen: type NACK, a known reason, to the peer; per reason, its
+    // PSNs are the model's in order with some missing at most (a NACK that
+    // finds the framer's slot taken is dropped; check_csrs counts those)
+    function void check_nacks();
+      int ptr[5] = '{default: 0};
+      foreach (nacks[k]) begin
+        bit [511:0] d = nacks[k].d;
+        int code = d[8*43 +: 8];
+        bit [15:0] psn = {d[8*46 +: 8], d[8*47 +: 8]};
+        bit found = 0;
+        if (d[8*42 +: 8] != 8'h40) `uvm_error("SB", "NACK PDS type/next-header != 0x40")
+        if ({d[8*0 +: 8], d[8*1 +: 8], d[8*2 +: 8], d[8*3 +: 8], d[8*4 +: 8], d[8*5 +: 8]} != PEER_MAC ||
+            {d[8*30 +: 8], d[8*31 +: 8], d[8*32 +: 8], d[8*33 +: 8]} != PEER_IP ||
+            {d[8*36 +: 8], d[8*37 +: 8]} != PEER_PORT)
+          `uvm_error("SB", "NACK not addressed to the peer")
+        if (code < 1 || code > 4) begin
+          `uvm_error("SB", $sformatf("NACK reason %0d", code))
+          continue;
+        end
+        for (int i = ptr[code]; i < exp_nk[code].size(); i++)
+          if (exp_nk[code][i] == psn) begin ptr[code] = i + 1; found = 1; break; end
+        if (!found)
+          `uvm_error("SB", $sformatf("NACK %0d (reason %0d, PSN %0d) matches no later model NACK", k, code, psn))
+      end
+      if (nacks.size() < n_nk_exp) bump("nacks_dropped");
+    endfunction
+
     function void check_csrs(bit [31:0] rx_cnt, bit [31:0] commit_cnt, bit [31:0] exp_psn,
-                             bit [31:0] status);
+                             bit [31:0] status, bit [31:0] nack_cnt);
       bit [3:0] exp_st = {err_trunc, err_bounds, err_rkey, 1'b0};
       if (rx_cnt != n_acc)         `uvm_error("SB", $sformatf("RX_PKT_CNT %0d != %0d", rx_cnt, n_acc))
       if (commit_cnt != n_commit)  `uvm_error("SB", $sformatf("COMMIT_CNT %0d != %0d", commit_cnt, n_commit))
       if (exp_psn != {16'd0, base}) `uvm_error("SB", $sformatf("EXP_PSN %0d != %0d", exp_psn, base))
       if (status[3:0] != exp_st)   `uvm_error("SB", $sformatf("STATUS 0x%0h != 0x%0h", status[3:0], exp_st))
+      // NACK_CNT: sent = NACK frames seen, sent + dropped = the model's NACKs
+      if (nack_cnt[15:0] != nacks.size() || nack_cnt[15:0] + nack_cnt[31:16] != n_nk_exp)
+        `uvm_error("SB", $sformatf("NACK_CNT sent %0d dropped %0d: %0d NACKs seen, %0d expected",
+                                   nack_cnt[15:0], nack_cnt[31:16], nacks.size(), n_nk_exp))
     endfunction
 
     function void check_phase(uvm_phase phase);
       check_writes();
       check_acks();
+      check_nacks();
     endfunction
 
     function void report_phase(uvm_phase phase);
       string s = "";
       foreach (cov[k]) s = {s, $sformatf("\n  %-22s %0d", k, cov[k])};
-      `uvm_info("SB", $sformatf("%0d frames, %0d accepted, %0d committed, %0d write beats, %0d ACKs, cum %0d%s",
-                n_frames, n_acc, n_commit, beats.size(), acks.size(), base, s), UVM_LOW)
+      `uvm_info("SB", $sformatf("%0d frames, %0d accepted, %0d committed, %0d write beats, %0d ACKs, %0d NACKs, cum %0d%s",
+                n_frames, n_acc, n_commit, beats.size(), acks.size(), nacks.size(), base, s), UVM_LOW)
     endfunction
   endclass
 
@@ -769,6 +820,8 @@ package uet_uvm_pkg;
           PK_LONG:     it.extra = urand(1, 130);
           PK_RUNT:     it.cut = urand(1, 64);
           PK_DUP:      it.psn = next_psn - 16'(urand(1, 300));   // old: below the window
+          // ahead of the window (base <= next_psn): written, NACKed, not recorded
+          PK_AHEAD:    it.psn = next_psn + 16'(urand(256, 4000));
           PK_TRUNC: begin
             if (it.len == 0) fill(it, urand(1, max_len));
             it.cut = urand(65, HDR + it.len - 1);      // also inside the header
@@ -778,7 +831,7 @@ package uet_uvm_pkg;
         // error kinds do not use up a PSN: put it back
         if (it.kind inside {PK_BAD_RKEY, PK_OOB, PK_WRAP, PK_IPLEN, PK_NOTUET, PK_RUNT})
           pending.push_front(it.psn);
-        if (it.kind == PK_DUP) pending.push_front(held);   // the pool PSN was not used
+        if (it.kind inside {PK_DUP, PK_AHEAD}) pending.push_front(held);   // the pool PSN was not used
         send(it);
         if (it.kind == PK_TRUNC) begin                 // retransmit it whole
           uet_pkt_item rt = uet_pkt_item::type_id::create("rt");
@@ -841,7 +894,7 @@ package uet_uvm_pkg;
     task run_phase(uvm_phase phase);
       axil_seq    a = axil_seq::type_id::create("a");
       pkt_mix_seq s = pkt_mix_seq::type_id::create("s");
-      bit [31:0]  rxc, cc, ep, st;
+      bit [31:0]  rxc, cc, ep, st, nk;
       phase.raise_objection(this);
       wait (vif.rst_n === 1'b1);
       repeat (4) @(posedge vif.clk);
@@ -856,7 +909,8 @@ package uet_uvm_pkg;
       if (env.sb.n_commit == 0) `uvm_error("TEST", "no packet committed")
       a.rd(CSR_RX_PKT_CNT, rxc); a.rd(CSR_COMMIT_CNT, cc);
       a.rd(CSR_EXP_PSN, ep);     a.rd(CSR_STATUS, st);
-      env.sb.check_csrs(rxc, cc, ep, st);
+      a.rd(CSR_NACK_CNT, nk);
+      env.sb.check_csrs(rxc, cc, ep, st, nk);
       phase.drop_objection(this);
     endtask
 
@@ -889,7 +943,7 @@ package uet_uvm_pkg;
       s.n = 80; s.max_len = 400; s.ooo_group = 4;   // always exercise gap release
       s.w[PK_GOOD] = 4; s.w[PK_BAD_RKEY] = 1; s.w[PK_OOB] = 1; s.w[PK_WRAP] = 1;
       s.w[PK_IPLEN] = 1; s.w[PK_TRUNC] = 2; s.w[PK_LONG] = 1; s.w[PK_RUNT] = 1;
-      s.w[PK_NOTUET] = 1; s.w[PK_DUP] = 1;
+      s.w[PK_NOTUET] = 1; s.w[PK_DUP] = 1; s.w[PK_AHEAD] = 1;
     endfunction
   endclass
 
@@ -990,13 +1044,15 @@ package uet_uvm_pkg;
   endclass
 
   // truncated frames under W back-pressure with the next frame already on RX:
-  // aborts land while the DMA holds a zero-fill beat (W must stay stable)
+  // aborts land while the DMA holds a zero-fill beat (W must stay stable).
+  // TX is ready 10 % of the time, so truncation NACKs queue behind ACKs and
+  // find the framer's one NACK slot taken (dropped, counted in NACK_CNT)
   class uet_abort_test extends uet_base_test;
     `uvm_component_utils(uet_abort_test)
     function new(string name, uvm_component parent); super.new(name, parent); endfunction
     virtual function void configure();
       cfg.rx_valid_pct = 40;   // the next frame arrives while the zero-fill beat is held
-      cfg.aw_ready_pct = 50; cfg.w_ready_pct = 25; cfg.tx_ready_pct = 80; cfg.b_delay_max = 6;
+      cfg.aw_ready_pct = 50; cfg.w_ready_pct = 25; cfg.tx_ready_pct = 10; cfg.b_delay_max = 6;
     endfunction
     virtual function void mix(pkt_mix_seq s);
       s.n = 120; s.max_len = 1200; s.ooo_group = 3;
@@ -1017,7 +1073,7 @@ package uet_uvm_pkg;
       s.n = n; s.max_len = 1200; s.ooo_group = urand(2, 8);
       s.w[PK_GOOD] = 12; s.w[PK_BAD_RKEY] = 1; s.w[PK_OOB] = 1; s.w[PK_WRAP] = 1;
       s.w[PK_IPLEN] = 1; s.w[PK_TRUNC] = 2; s.w[PK_LONG] = 1; s.w[PK_RUNT] = 1;
-      s.w[PK_NOTUET] = 1; s.w[PK_DUP] = 1;
+      s.w[PK_NOTUET] = 1; s.w[PK_DUP] = 1; s.w[PK_AHEAD] = 1;
       `uvm_info("TEST", $sformatf("rand: %0d pkts, ooo_group %0d, rx %0d%% aw %0d%% w %0d%% tx %0d%% bdly<=%0d",
                 n, s.ooo_group, cfg.rx_valid_pct, cfg.aw_ready_pct, cfg.w_ready_pct,
                 cfg.tx_ready_pct, cfg.b_delay_max), UVM_LOW)

@@ -72,7 +72,7 @@ module uet_axi_bridge #(
 );
 
   // ---- CSR <-> datapath -----------------------------------------------------
-  logic        cfg_enable, cfg_soft_reset;
+  logic        cfg_enable, cfg_soft_reset, cfg_nack_dis;
   logic [63:0] cfg_mr_base;
   logic [31:0] cfg_mr_len, cfg_mr_rkey;
   logic [15:0] cfg_base_psn;
@@ -88,6 +88,7 @@ module uet_axi_bridge #(
   logic [KEEP_W-1:0]             pl_tkeep;
   logic                          pl_tvalid, pl_tready, pl_tlast;
   logic                          frame_end, frame_abort;
+  logic [15:0]                   frame_psn;
   logic                          commit_valid;
   logic [15:0]                   commit_psn;
 
@@ -95,6 +96,18 @@ module uet_axi_bridge #(
   logic                          ack_valid;
   logic [15:0]                   ack_cum_psn, pds_base_psn;
   logic [uet_pkg::PSN_WIN-1:0]   ack_sack;
+  logic                          oow_valid;
+  logic [15:0]                   oow_psn;
+
+  // ---- NACK sources ---------------------------------------------------------
+  // rejected on the header beat (R_Key / bounds: that packet's own PSN and
+  // outer header), truncated (frame_abort), or committed ahead of the PSN
+  // window (tracker). The parser's two can't coincide (header beat vs frame
+  // end); a tracker NACK in the same clock as one of them loses and counts as
+  // a drop, like a NACK that finds the framer's slot taken.
+  logic                          nk_rej, nk_valid, nk_own, nk_lost, tx_nack_sent, tx_nack_drop;
+  logic [7:0]                    nk_code;
+  logic [15:0]                   nk_psn;
 
   uet_csr u_csr (
     .clk            (clk),
@@ -117,6 +130,7 @@ module uet_axi_bridge #(
     .s_axil_rvalid  (s_axil_rvalid),
     .s_axil_rready  (s_axil_rready),
     .cfg_enable     (cfg_enable),
+    .cfg_nack_dis   (cfg_nack_dis),
     .cfg_soft_reset (cfg_soft_reset),
     .cfg_mr_base    (cfg_mr_base),
     .cfg_mr_len     (cfg_mr_len),
@@ -128,6 +142,8 @@ module uet_axi_bridge #(
     .sts_bounds_err (sts_bounds_err),
     .sts_trunc_err  (sts_trunc_err),
     .sts_commit_inc (commit_valid),
+    .sts_nack_sent  (tx_nack_sent),
+    .sts_nack_drop  ({1'b0, tx_nack_drop} + {1'b0, nk_lost}),
     .sts_exp_psn    (pds_base_psn)
   );
 
@@ -158,7 +174,8 @@ module uet_axi_bridge #(
     .busy             (rx_busy),
     .trunc_err        (sts_trunc_err),
     .frame_end        (frame_end),
-    .frame_abort      (frame_abort)
+    .frame_abort      (frame_abort),
+    .frame_psn        (frame_psn)
   );
 
   // ACTIVE reflects a packet in the parser or a write still in flight
@@ -207,18 +224,37 @@ module uet_axi_bridge #(
     .ack_valid     (ack_valid),
     .ack_cum_psn   (ack_cum_psn),
     .ack_sack      (ack_sack),
-    .base_psn      (pds_base_psn)
+    .base_psn      (pds_base_psn),
+    .oow_valid     (oow_valid),
+    .oow_psn       (oow_psn)
   );
+
+  assign nk_rej   = sts_rkey_err | sts_bounds_err;
+  assign nk_valid = nk_rej | frame_abort | oow_valid;
+  assign nk_own   = nk_rej;
+  assign nk_code  = sts_rkey_err   ? uet_pkg::NACK_RKEY   :
+                    sts_bounds_err ? uet_pkg::NACK_BOUNDS :
+                    frame_abort    ? uet_pkg::NACK_TRUNC  : uet_pkg::NACK_OOW;
+  assign nk_psn   = nk_rej ? rx_desc.psn : frame_abort ? frame_psn : oow_psn;
+  assign nk_lost  = oow_valid & (nk_rej | frame_abort) & ~cfg_nack_dis;
 
   uet_tx_framer u_tx (
     .clk              (clk),
     .rst_n            (rst_n),
     .enable           (cfg_enable),
+    .nack_dis         (cfg_nack_dis),
     .s_outer          (rx_outer),
     .s_outer_valid    (rx_desc_valid),
     .ack_valid        (ack_valid),
     .ack_cum_psn      (ack_cum_psn),
     .ack_sack         (ack_sack),
+    .nack_valid       (nk_valid),
+    .nack_code        (nk_code),
+    .nack_psn         (nk_psn),
+    .nack_own_outer   (nk_own),
+    .nack_outer       (rx_outer),
+    .nack_sent        (tx_nack_sent),
+    .nack_drop        (tx_nack_drop),
     .m_axis_tx_tdata  (m_axis_tx_tdata),
     .m_axis_tx_tkeep  (m_axis_tx_tkeep),
     .m_axis_tx_tvalid (m_axis_tx_tvalid),
