@@ -330,6 +330,36 @@ guarantees on the wire and formal proves on both sides (§7, DMA counter widths)
     0xFFF8.. so every queue entry's PSN bits toggle, and stays at 100 % of
     coverable points. UVM `tb_top` builds 8. Formal stays at `MAX_OUT = 2`.
 
+16. **Parser ↔ DMA pipelining** (`docs/THROUGHPUT.md`) — removes the fixed
+    per-packet cost that kept small packets at 60–75 % of the link even with no
+    B latency. The DMA starts a burst with AWVALID and its first W beat in one
+    clock and tracks AW and W independently (W may lead AWREADY; next burst
+    once both are in; AWADDR / AWLEN latched). The parser takes the next
+    header beat as soon as the DMA's issue side is idle (`desc_ready`) and
+    reports each accepted frame's end with `frame_end` / `frame_abort`
+    pulses, held in a one-entry token in the DMA: the final burst's completion
+    entry waits for it (`S_FIN`), an abort zero-fills the open burst, a
+    zero-length packet commits with it. `frame_open`, `pl_abort`, the parser's
+    `S_ABORT` and the DMA's `issue_busy` are gone. Gain at 8 slots: every size
+    at the RX-link ceiling while the slots cover the latency (64 B 12.80 →
+    21.33 B/clk up to L = 16, 256 B 32.00 → 42.67, 1 KB 51.20 → 56.89 up to
+    L = 64). `make perf`: new recurrence, 195 points within 0.32 % (the old
+    one misses 167); UVM `uet_perf_test` carries it too. Every memory slave
+    model (cocotb, C++, both UVM agents) accepts W before AW. Formal: DMA props
+    rewritten (independent AW/W, one AW per burst, exact WLAST, frame-end
+    contract as the environment, AWLEN <= 63 in every state — the evidence
+    for the new AWLEN[7:6] coverage waivers), parser props gain the
+    frame-end contract (once per accepted packet, the first clock input and
+    payload are both done, abort exactly for a short frame) and the header
+    beat only while `desc_ready`. Also restores the DMA data job's strobe and
+    byte-placement asserts, which PR #19 dropped by mistake (its BMC base
+    case is now depth 4, >= its induction depth). Mutants caught: commit
+    ignoring abort, final entry before the token, a burst start ignoring the
+    slot count (by induction), next burst before the AW is in, WLAST off by
+    one on a burst's first beat, no frame end after a dropped tail, header
+    beat ignoring `desc_ready`. Harness: 4 KB packets under W throttle so the
+    7-bit burst counter's top bit toggles; still 100 % of coverable points.
+
 ## 5. Open points
 
 - **`UET_UDP_PORT`** — *resolved.* Set to `0x12B9` (4793), the IANA-registered
